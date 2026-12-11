@@ -15,8 +15,11 @@ from coherent_cluster_stack.pipeline import (
     PIPELINE_STAGES,
     build_j1_qualified_request,
     build_j2_unqualified_request,
+    build_j3_multisite_request,
     run_stack_pipeline,
 )
+from coherent_cluster_stack.planner import plan as stack_plan
+from scorecard.run import score as run_scorecard
 
 
 class TestM1SchemasAndJourneys(unittest.TestCase):
@@ -35,18 +38,30 @@ class TestM1SchemasAndJourneys(unittest.TestCase):
         self.assertGreater(report["metrics"]["tokens_per_minute_at_slo"], 0.0)
         self.assertEqual(len(report["audit_trail"]), 2)
 
-    def test_j2_missing_or_multisite_fabric_refused_fail_closed(self) -> None:
-        report = run_stack_pipeline(build_j2_unqualified_request())
+    def test_j2_complete_valid_profile_refused_for_workload_mismatch(self) -> None:
+        # F1: J2 has a complete, valid fabric-qualification/v1 profile (2-way PCIe),
+        # refused specifically because scale_up.domain_size 2 < required 8.
+        req = build_j2_unqualified_request()
+        self.assertIsNotNone(req["fabric_profile"])
+        report = run_stack_pipeline(req)
         self.assertEqual(report["outcome"], "refused")
+        self.assertIn("scale_up.domain_size 2 < workload min_scale_up_domain 8", report["refusal_reason"])
         self.assertEqual(report["metrics"]["useful_accelerator_hours"], 0.0)
         self.assertEqual(report["metrics"]["refused_bad_capacity_rate"], 1.0)
 
-        # Multi-site claim refused
-        bad = build_j1_qualified_request()["fabric_profile"]
-        bad["is_single_coherent_site"] = False
-        bad["sites"] = ["site-a", "site-b"]
-        with self.assertRaises(FabricQualificationError):
-            validate_fabric_qualification_v1(bad, 1024)
+    def test_j3_multisite_inventory_refused_as_one_fabric(self) -> None:
+        # F1: J3 multi-site is its own case with an explicit multi-site refusal reason.
+        report = run_stack_pipeline(build_j3_multisite_request())
+        self.assertEqual(report["outcome"], "refused")
+        self.assertIn("Multi-site", report["refusal_reason"])
+
+    def test_f2_planner_passes_frozen_scorecard_journeys(self) -> None:
+        result = run_scorecard(stack_plan)
+        cand_journeys = {j["scenario"]: j for j in result["candidate"]["journeys"]}
+        self.assertTrue(cand_journeys["J1"]["journey_pass"], cand_journeys["J1"])
+        self.assertTrue(cand_journeys["J2"]["journey_pass"], cand_journeys["J2"])
+        self.assertEqual(result["journeys_passed"], 7)
+        self.assertTrue(result["passed"])
 
     def test_tool_guard_denies_unsafe_action_and_nan_inputs(self) -> None:
         tg = ToolGuardGate()

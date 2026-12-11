@@ -32,10 +32,15 @@ Capacity is **always counted as coherent clusters** (`fabric-qualification/v1`),
 ```bash
 git clone https://github.com/dimaggi-ai/coherent-cluster-stack.git
 cd coherent-cluster-stack
-make lint   # Validate all v1 JSON Schemas
-make test   # Run schema, Tool Guard, J1 (success) and J2 (refusal) journey tests
-make demo   # Run J1 + J2 end-to-end chain and emit structured decision reports
+make lint       # Validate all v1 JSON Schemas
+make test       # Run schema, Tool Guard, J1/J2/J3 and frozen scorecard tests
+make scorecard  # Score coherent_cluster_stack.planner:plan against the frozen scorecard
+make demo       # Run J1 + J2 + J3 end-to-end chain and emit structured decision reports
 ```
+
+## Frozen Scorecard
+
+Every milestone is measured against the frozen scorecard in [`scorecard/README.md`](scorecard/README.md) (7 journeys, 6 metrics, naive raw-accelerator baseline, pinned by `scorecard/MANIFEST.sha256`).
 
 ## Current Milestone Status (M1)
 

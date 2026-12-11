@@ -99,15 +99,69 @@ def build_j1_qualified_request() -> Dict[str, Any]:
 
 
 def build_j2_unqualified_request() -> Dict[str, Any]:
-    """J2 (Refusal): Raw accelerator count with missing/unqualified fabric (must fail closed)."""
+    """J2 (Refusal): Complete, valid 2-way PCIe profile that fails a tensor-parallel-8 training job."""
     return {
-        "journey_id": "J2_refusal_no_qualifying_fabric",
-        "requested_accelerators": 1024,
-        "horizon_hours": 168.0,
-        "target_tpm_slo": 2_400_000.0,
-        "hourly_fixed_usd": 2.60,
-        "fabric_profile": None,
+        "journey_id": "J2_refusal_workload_fabric_mismatch",
+        "requested_accelerators": 512,
+        "horizon_hours": 720.0,
+        "target_tpm_slo": 0.0,
+        "hourly_fixed_usd": 1.60,
+        "workload_requirements": {
+            "min_scale_up_domain": 8,
+            "min_scale_out_gbps_per_accel": 200.0,
+            "min_checkpoint_gbps_per_accel": 0.5,
+        },
+        "fabric_profile": {
+            "schema_version": "fabric-qualification/v1",
+            "fabric_id": "fab-pcie-pairs-site-1",
+            "family": "pcie_pairs_100g",
+            "is_single_coherent_site": True,
+            "sites": ["site-1"],
+            "scale_up": {
+                "domain_size": {
+                    "value": 2,
+                    "source": "PCIe 2-way bridge assumption (J2 scenario)",
+                    "as_of": "2026-12-11",
+                },
+                "bandwidth_gbps_per_accelerator_unidirectional": {
+                    "value": 512.0,
+                    "source": "PCIe Gen5 x16 unidirectional assumption",
+                    "as_of": "2026-12-11",
+                },
+            },
+            "scale_out": {
+                "bandwidth_gbps_per_accelerator": {
+                    "value": 100.0,
+                    "source": "100G Ethernet NIC assumption (J2 scenario)",
+                    "as_of": "2026-12-11",
+                },
+                "oversubscription": {
+                    "value": 3.0,
+                    "source": "3:1 oversubscribed Ethernet assumption (J2 scenario)",
+                    "as_of": "2026-12-11",
+                },
+                "max_accelerators_per_fabric": {
+                    "value": 1024,
+                    "source": "Single-site PCIe pool ceiling assumption",
+                    "as_of": "2026-12-11",
+                },
+            },
+            "storage": {
+                "checkpoint_bandwidth_gbps": 102.4,
+                "note": "0.2 Gbps/accel across 512 GPUs (J2 scenario assumption)",
+            },
+            "failure_domains": ["rack-group-1"],
+        },
     }
+
+
+def build_j3_multisite_request() -> Dict[str, Any]:
+    """J3 (Multi-site refusal): Two sites claimed as one coherent fabric (must fail closed)."""
+    j1 = build_j1_qualified_request()
+    j1["journey_id"] = "J3_refusal_multisite_as_one_fabric"
+    j1["fabric_profile"]["is_single_coherent_site"] = False
+    j1["fabric_profile"]["sites"] = ["site-1", "site-2"]
+    return j1
 
 
 def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = None) -> Dict[str, Any]:
@@ -142,7 +196,11 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
 
     # Stage 3: Fabric Qualification (fail-closed gate — coherent clusters, never raw accelerators)
     try:
-        qual = validate_fabric_qualification_v1(request.get("fabric_profile"), req_accels)
+        qual = validate_fabric_qualification_v1(
+            request.get("fabric_profile"),
+            req_accels,
+            workload_requirements=request.get("workload_requirements"),
+        )
     except FabricQualificationError as exc:
         stages.append(
             _envelope(

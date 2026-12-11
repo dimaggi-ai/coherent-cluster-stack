@@ -55,8 +55,16 @@ def _check_dated_positive(name: str, obj: Any) -> float:
     return float(val)
 
 
-def validate_fabric_qualification_v1(profile: Any, requested_accelerators: int) -> Dict[str, Any]:
-    """Fail-closed validator for fabric-qualification/v1 (coherent clusters, never raw accelerators)."""
+def validate_fabric_qualification_v1(
+    profile: Any,
+    requested_accelerators: int,
+    workload_requirements: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Fail-closed validator for fabric-qualification/v1 (coherent clusters, never raw accelerators).
+
+    Validates both fabric-profile provenance/coherence and the workload's limiting requirements
+    (scale-up domain size, effective scale-out bandwidth, and checkpoint storage bandwidth).
+    """
     if not isinstance(profile, dict):
         raise FabricQualificationError("Fabric profile missing or not a JSON object")
     if profile.get("schema_version") != "fabric-qualification/v1":
@@ -104,6 +112,31 @@ def validate_fabric_qualification_v1(profile: Any, requested_accelerators: int) 
         raise FabricQualificationError(
             f"Requested {requested_accelerators} accelerators exceeds single-fabric ceiling {int(max_accels)}"
         )
+
+    # Workload-need qualification (F1 / F3)
+    if workload_requirements:
+        min_su = int(workload_requirements.get("min_scale_up_domain", 1))
+        if int(domain_size) < min_su:
+            raise FabricQualificationError(
+                f"Fabric scale_up.domain_size {int(domain_size)} < workload min_scale_up_domain {min_su}"
+            )
+        min_so = float(workload_requirements.get("min_scale_out_gbps_per_accel", 0.0))
+        eff_so = so_bw / oversub
+        if eff_so < min_so:
+            raise FabricQualificationError(
+                f"Effective scale-out bandwidth {eff_so:.1f} Gbps/accel < workload min {min_so:.1f} Gbps/accel"
+            )
+        min_ckpt = float(workload_requirements.get("min_checkpoint_gbps_per_accel", 0.0))
+        if min_ckpt > 0.0:
+            if ckpt_bw is None:
+                raise FabricQualificationError(
+                    "Workload requires checkpoint bandwidth but storage.checkpoint_bandwidth_gbps is null"
+                )
+            ckpt_per_accel = float(ckpt_bw) / float(requested_accelerators)
+            if ckpt_per_accel < min_ckpt:
+                raise FabricQualificationError(
+                    f"Checkpoint bandwidth {ckpt_per_accel:.3f} Gbps/accel < workload min {min_ckpt:.3f} Gbps/accel"
+                )
 
     return {
         "fabric_id": profile["fabric_id"],
