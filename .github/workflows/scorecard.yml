@@ -1,4 +1,4 @@
-name: ci
+name: scorecard
 on:
   pull_request:
   push:
@@ -14,6 +14,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: make test
-      - run: make scorecard
-      - run: make scorecard-reference
+      - run: python -m unittest tests.test_scorecard -v
+        env: {PYTHONDONTWRITEBYTECODE: "1"}
+      - run: python -m scorecard.run
+      - run: python -m scorecard.run --planner reference_fixture_planner:plan
+        env: {PYTHONPATH: "tests:."}

@@ -1,4 +1,4 @@
-# Coherent-Cluster Stack
+# Coherent-Cluster Stack: frozen scorecard
 
 An end-to-end, reproducible AI-infrastructure stack that counts capacity as **coherent clusters**, never as raw accelerators. An accelerator counts as useful only inside a fabric that can carry its workload: the scale-up domain, the scale-out network, and storage and checkpoint bandwidth.
 
@@ -7,7 +7,7 @@ demand → contracts and lease-vs-own → fabric qualification → placement →
        → hot-swap reserve → serving (tokens per minute) → dispatch → power → decision report
 ```
 
-**Status (11 December 2026):** the frozen **scorecard** is in place. The stack itself is being built against it, milestone by milestone. The goal is that `make demo` runs the whole flow on open-source software in Docker, CPU-only, on a laptop.
+This folder is the frozen scorecard: every stack milestone is measured against it. The stack itself lives in the rest of this repository.
 
 ## Who it is for
 
@@ -21,20 +21,20 @@ Needs Python 3.10 or later and nothing else.
 
 ```bash
 git clone https://github.com/dimaggi-ai/coherent-cluster-stack && cd coherent-cluster-stack
-make test                  # 22 tests
-make scorecard             # baseline: the naive raw-accelerator planner
-make scorecard-reference   # a minimal fabric-aware fixture, to show the scorecard separates planners
+python3 -m unittest tests.test_scorecard          # 22 tests
+python3 -m scorecard.run                           # baseline: the naive raw-accelerator planner
+PYTHONPATH=tests:. python3 -m scorecard.run --planner reference_fixture_planner:plan   # shows the scorecard separates planners
 ```
 
 To score your own planner, write a function that takes a scenario's public view and returns a `plan/v1` dict:
 
 ```bash
-make scorecard PLANNER=my_pkg.planner:plan    # or PLANS=dir/ containing J1.json … J7.json
+python3 -m scorecard.run --planner my_pkg.planner:plan    # or --plans dir/ containing J1.json … J7.json
 ```
 
 ## The scorecard
 
-Seven journeys, in [`scorecard/scenarios/`](scorecard/scenarios):
+Seven journeys, in [`scenarios/`](scenarios):
 
 | Journey | What it tests |
 |---|---|
@@ -46,7 +46,7 @@ Seven journeys, in [`scorecard/scenarios/`](scorecard/scenarios):
 | J6 lease vs own | Costs both options over the real horizon, including residual value |
 | J7 agent action | Refuses and escalates a network change that would partition a running job |
 
-Six metrics, in [`scorecard/metrics.json`](scorecard/metrics.json):
+Six metrics, in [`metrics.json`](metrics.json):
 - useful accelerator-hours;
 - cost per useful accelerator-hour;
 - tokens per minute at SLO;
@@ -74,7 +74,7 @@ Six metrics, in [`scorecard/metrics.json`](scorecard/metrics.json):
 - **The evaluator computes every metric itself.** Plans contain decisions, never numbers.
 - **Plans that break the contract are refused, not scored.** That covers over-committed islands, missing action decisions, dispatch shares that don't sum to 1, NaN or boolean counts, and a job both refused and allocated.
 - **Edge strategies are tested:** refusing everything loses; escalating everything costs interventions; silently denying an unsafe action fails J7.
-- **The scorecard is frozen.** [`scorecard/MANIFEST.sha256`](scorecard/MANIFEST.sha256) pins the scenarios, metrics, evaluator, baseline and runner, and the runner refuses to score if any of them changed. Changes need the technical acceptor's decision.
+- **The scorecard is frozen.** [`MANIFEST.sha256`](MANIFEST.sha256) pins the scenarios, metrics, evaluator, baseline and runner, and the runner refuses to score if any of them changed. Changes need the technical acceptor's decision.
 
 ## Evidence labels
 
@@ -100,6 +100,3 @@ This repo connects existing components; it does not copy them:
 - [ai-cluster-chaos-fidelity](https://github.com/dimaggi-ai/ai-cluster-chaos-fidelity);
 - [tool-guard-core](https://github.com/dimaggi-ai/tool-guard-core).
 
-## Licence
-
-Apache-2.0.
