@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dimaggi.ai/schemas/coherent-cluster-stack/fabric_qualification.v1.schema.json",
+  "title": "FabricQualificationV1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "fabric_id",
+    "family",
+    "is_single_coherent_site",
+    "sites",
+    "scale_up",
+    "scale_out",
+    "storage",
+    "failure_domains"
+  ],
+  "properties": {
+    "schema_version": {"type": "string", "const": "fabric-qualification/v1"},
+    "fabric_id": {"type": "string", "minLength": 1},
+    "family": {"type": "string", "minLength": 1},
+    "is_single_coherent_site": {"type": "boolean", "const": true},
+    "sites": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1},
+    "scale_up": {
+      "type": "object",
+      "required": ["domain_size", "bandwidth_gbps_per_accelerator_unidirectional"],
+      "properties": {
+        "domain_size": {"$ref": "#/$defs/dated_positive_number"},
+        "bandwidth_gbps_per_accelerator_unidirectional": {"$ref": "#/$defs/dated_positive_number"}
+      }
+    },
+    "scale_out": {
+      "type": "object",
+      "required": ["bandwidth_gbps_per_accelerator", "oversubscription", "max_accelerators_per_fabric"],
+      "properties": {
+        "bandwidth_gbps_per_accelerator": {"$ref": "#/$defs/dated_positive_number"},
+        "oversubscription": {"$ref": "#/$defs/dated_positive_number"},
+        "max_accelerators_per_fabric": {"$ref": "#/$defs/dated_positive_number"}
+      }
+    },
+    "storage": {
+      "type": "object",
+      "required": ["checkpoint_bandwidth_gbps"],
+      "properties": {
+        "checkpoint_bandwidth_gbps": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "note": {"type": "string"}
+      }
+    },
+    "failure_domains": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+  },
+  "$defs": {
+    "dated_positive_number": {
+      "type": "object",
+      "required": ["value", "source", "as_of"],
+      "properties": {
+        "value": {"type": "number", "exclusiveMinimum": 0},
+        "source": {"type": "string", "minLength": 1},
+        "as_of": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"}
+      }
+    }
+  }
+}

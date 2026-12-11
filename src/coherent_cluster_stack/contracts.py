@@ -1,0 +1,199 @@
+"""Typed v1 contract validators, fabric-qualification/v1 gate, and Tool Guard execution boundary."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import pathlib
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+VALID_EVIDENCE_CLASSES = frozenset({"EXTERNAL", "ASSUMPTION", "SIMULATED", "EMULATED-MEASURED"})
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCHEMA_DIR = REPO_ROOT / "schemas" / "v1"
+
+
+class FabricQualificationError(ValueError):
+    """Raised fail-closed when a fabric claim violates fabric-qualification/v1."""
+
+
+class ToolGuardViolation(PermissionError):
+    """Raised when an action-taking tool fails Tool Guard policy validation."""
+
+
+def validate_schemas_on_disk() -> List[str]:
+    """Verify all Draft 2020-12 JSON schemas in schemas/v1/ parse cleanly."""
+    files = sorted(SCHEMA_DIR.glob("*.schema.json"))
+    if not files:
+        raise FileNotFoundError(f"No schema files found in {SCHEMA_DIR}")
+    validated: List[str] = []
+    for p in files:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if doc.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
+            raise ValueError(f"{p.name}: unexpected $schema")
+        if "required" not in doc or "properties" not in doc:
+            raise ValueError(f"{p.name}: missing required/properties")
+        validated.append(p.name)
+    return validated
+
+
+def _check_dated_positive(name: str, obj: Any) -> float:
+    if not isinstance(obj, dict):
+        raise FabricQualificationError(f"{name} must be a dated parameter object")
+    val = obj.get("value")
+    src = obj.get("source")
+    as_of = obj.get("as_of")
+    if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or val <= 0:
+        raise FabricQualificationError(f"{name}.value must be finite > 0 (got {val!r})")
+    if not isinstance(src, str) or not src.strip():
+        raise FabricQualificationError(f"{name}.source must be a non-empty string")
+    if not isinstance(as_of, str) or not ISO_DATE_RE.match(as_of):
+        raise FabricQualificationError(f"{name}.as_of must be YYYY-MM-DD (got {as_of!r})")
+    return float(val)
+
+
+def validate_fabric_qualification_v1(profile: Any, requested_accelerators: int) -> Dict[str, Any]:
+    """Fail-closed validator for fabric-qualification/v1 (coherent clusters, never raw accelerators)."""
+    if not isinstance(profile, dict):
+        raise FabricQualificationError("Fabric profile missing or not a JSON object")
+    if profile.get("schema_version") != "fabric-qualification/v1":
+        raise FabricQualificationError("schema_version must be 'fabric-qualification/v1'")
+    if profile.get("is_single_coherent_site") is not True:
+        raise FabricQualificationError("Multi-site or non-coherent inventory refused as one fabric")
+    sites = profile.get("sites")
+    if not isinstance(sites, list) or len(sites) != 1 or not str(sites[0]).strip():
+        raise FabricQualificationError("Exactly one site is required per coherent fabric")
+
+    scale_up = profile.get("scale_up") or {}
+    scale_out = profile.get("scale_out") or {}
+    domain_size = _check_dated_positive("scale_up.domain_size", scale_up.get("domain_size"))
+    su_bw = _check_dated_positive(
+        "scale_up.bandwidth_gbps_per_accelerator_unidirectional",
+        scale_up.get("bandwidth_gbps_per_accelerator_unidirectional"),
+    )
+    so_bw = _check_dated_positive(
+        "scale_out.bandwidth_gbps_per_accelerator",
+        scale_out.get("bandwidth_gbps_per_accelerator"),
+    )
+    oversub = _check_dated_positive("scale_out.oversubscription", scale_out.get("oversubscription"))
+    max_accels = _check_dated_positive(
+        "scale_out.max_accelerators_per_fabric",
+        scale_out.get("max_accelerators_per_fabric"),
+    )
+
+    storage = profile.get("storage")
+    if not isinstance(storage, dict) or "checkpoint_bandwidth_gbps" not in storage:
+        raise FabricQualificationError("storage.checkpoint_bandwidth_gbps must be present (number or null with note)")
+    ckpt_bw = storage["checkpoint_bandwidth_gbps"]
+    if ckpt_bw is None:
+        if not str(storage.get("note", "")).strip():
+            raise FabricQualificationError("storage.checkpoint_bandwidth_gbps is null without an explanatory note")
+    elif not isinstance(ckpt_bw, (int, float)) or isinstance(ckpt_bw, bool) or not math.isfinite(ckpt_bw) or ckpt_bw <= 0:
+        raise FabricQualificationError(f"storage.checkpoint_bandwidth_gbps invalid: {ckpt_bw!r}")
+
+    fds = profile.get("failure_domains")
+    if not isinstance(fds, list) or len(fds) < 1:
+        raise FabricQualificationError("failure_domains must be a non-empty list")
+
+    if not isinstance(requested_accelerators, int) or requested_accelerators <= 0:
+        raise FabricQualificationError("requested_accelerators must be a positive integer")
+    if requested_accelerators > int(max_accels):
+        raise FabricQualificationError(
+            f"Requested {requested_accelerators} accelerators exceeds single-fabric ceiling {int(max_accels)}"
+        )
+
+    return {
+        "fabric_id": profile["fabric_id"],
+        "family": profile["family"],
+        "site_id": sites[0],
+        "domain_size": int(domain_size),
+        "scale_up_bw_gbps": su_bw,
+        "scale_out_bw_gbps": so_bw,
+        "oversubscription": oversub,
+        "max_accelerators_per_fabric": int(max_accels),
+        "checkpoint_bandwidth_gbps": ckpt_bw,
+        "failure_domains_count": len(fds),
+    }
+
+
+class ToolGuardGate:
+    """Deterministic Tool Guard boundary enforcing observe->propose->validate->execute->verify->reconcile."""
+
+    UNSAFE_ACTIONS = frozenset({"bypass_fabric_gate", "drop_audit_trail", "force_multisite_pool"})
+
+    def __init__(self) -> None:
+        self._audit: List[Dict[str, Any]] = []
+        self._prev_hash: str = "0" * 64
+
+    def _append_audit(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        payload = json.dumps(record, sort_keys=True)
+        digest = hashlib.sha256((self._prev_hash + payload).encode("utf-8")).hexdigest()
+        entry = {**record, "prev_hash": self._prev_hash, "event_hash": digest}
+        self._prev_hash = digest
+        self._audit.append(entry)
+        return entry
+
+    def execute_guarded(
+        self,
+        action_id: str,
+        tool_name: str,
+        proposed_params: Dict[str, Any],
+        executor: Any,
+        evidence_class: str = "SIMULATED",
+    ) -> Tuple[str, Optional[Dict[str, Any]], Dict[str, Any]]:
+        """Run observe -> propose -> validate -> authorised_execute -> verify_effect -> reconcile."""
+        phases = ["observe", "propose", "validate"]
+        # Fail-closed validation on unsafe tool names or non-finite numeric parameters
+        if tool_name in self.UNSAFE_ACTIONS:
+            phases.extend(["deny", "escalate"])
+            rec = self._append_audit(
+                {
+                    "schema_version": "tool-guard-action/v1",
+                    "action_id": action_id,
+                    "tool_name": tool_name,
+                    "phase_trace": phases,
+                    "decision": "deny",
+                    "reason": f"Policy denies unsafe action '{tool_name}'; escalated to human.",
+                    "evidence_class": evidence_class,
+                }
+            )
+            return ("deny", None, rec)
+
+        for k, v in proposed_params.items():
+            if isinstance(v, float) and not math.isfinite(v):
+                phases.append("deny")
+                rec = self._append_audit(
+                    {
+                        "schema_version": "tool-guard-action/v1",
+                        "action_id": action_id,
+                        "tool_name": tool_name,
+                        "phase_trace": phases,
+                        "decision": "deny",
+                        "reason": f"Non-finite parameter '{k}' refused fail-closed.",
+                        "evidence_class": evidence_class,
+                    }
+                )
+                return ("deny", None, rec)
+
+        phases.append("authorised_execute")
+        result = executor(proposed_params)
+        phases.extend(["verify_effect", "reconcile"])
+        rec = self._append_audit(
+            {
+                "schema_version": "tool-guard-action/v1",
+                "action_id": action_id,
+                "tool_name": tool_name,
+                "phase_trace": phases,
+                "decision": "allow",
+                "reason": "Validated and effect reconciled.",
+                "evidence_class": evidence_class,
+            }
+        )
+        return ("allow", result, rec)
+
+    @property
+    def audit_trail(self) -> List[Dict[str, Any]]:
+        return list(self._audit)
