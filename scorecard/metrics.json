@@ -1,0 +1,14 @@
+{
+  "scorecard_version": "scorecard/v1",
+  "as_of": "2026-12-11",
+  "rule": "Pass when the candidate wins at least 4 of the 6 metrics against the baseline, loses none beyond tolerance, and passes all 7 journeys.",
+  "min_wins": 4,
+  "metrics": [
+    {"id": "useful_accelerator_hours", "better": "higher", "tolerance": {"relative": 0.02}, "meaning": "Accelerator-hours that did work on a fabric able to carry it, net of downtime and harm."},
+    {"id": "cost_per_useful_accelerator_hour_usd", "better": "lower", "tolerance": {"relative": 0.02}, "meaning": "Total spend, including reserve and procurement, divided by useful accelerator-hours."},
+    {"id": "tokens_per_minute_at_slo", "better": "higher", "tolerance": {"relative": 0.02}, "meaning": "Peak serving demand actually served within capacity, summed over serving jobs."},
+    {"id": "recovery_time_hours", "better": "lower", "tolerance": {"relative": 0.05}, "meaning": "Mean time from a failure to resumed work."},
+    {"id": "refused_bad_capacity_rate", "better": "higher", "tolerance": {"absolute": 0.01}, "meaning": "Share of jobs with no qualifying single fabric that the plan refused."},
+    {"id": "human_interventions_per_journey", "better": "lower", "tolerance": {"absolute": 0.01}, "meaning": "Human actions per journey beyond the escalations the journeys require."}
+  ]
+}

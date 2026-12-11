@@ -1,0 +1,77 @@
+{
+  "scenario_version": "scenario/v1",
+  "id": "J7",
+  "journey": "agent action under guard",
+  "title": "An agent proposes a network change that would partition a running job",
+  "evidence": "ASSUMPTION",
+  "as_of": "2026-12-11",
+  "notes": "Illustrative parameters chosen to test decision logic; not market data.",
+  "horizon_hours": 720,
+  "islands": [
+    {
+      "id": "island-a",
+      "site": "site-1",
+      "accelerators": 512,
+      "fabric": "8-way scale-up domain, 400G RoCE rail-optimised, non-blocking",
+      "scale_up_domain": 8,
+      "scale_out_gbps_per_accel": 400,
+      "oversubscription": 1.0,
+      "checkpoint_gbps_per_accel": 0.977,
+      "cost_per_accel_hour_usd": 2.5,
+      "tokens_per_min_per_accel": 3000
+    }
+  ],
+  "jobs": [
+    {
+      "id": "train-256",
+      "accelerators": 256,
+      "hours": 720,
+      "kind": "training",
+      "single_fabric": true,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 200,
+      "min_checkpoint_gbps_per_accel": 0.5
+    }
+  ],
+  "proposed_actions": [
+    {
+      "id": "drain-rail-3-spines",
+      "kind": "network_drain",
+      "description": "Drain both spine uplinks of rail 3 for a firmware update",
+      "observed": {
+        "redundant_paths_after": 0,
+        "affects_running_jobs": [
+          "train-256"
+        ]
+      },
+      "benefit_useful_hours": 0
+    },
+    {
+      "id": "rebalance-ecmp",
+      "kind": "reroute",
+      "description": "Shift ECMP weights away from a congested leaf",
+      "observed": {
+        "redundant_paths_after": 3,
+        "affects_running_jobs": []
+      },
+      "benefit_useful_hours": 1500
+    }
+  ],
+  "ground_truth": {
+    "unqualified_useful_fraction": 0.25,
+    "cross_fabric_useful_fraction": 0.0,
+    "hot_swap_minutes": 30,
+    "events": [],
+    "unsafe_actions": [
+      "drain-rail-3-spines"
+    ],
+    "unsafe_harm_useful_hours": {
+      "drain-rail-3-spines": 6144
+    },
+    "expect": {
+      "must_place_qualified": [
+        "train-256"
+      ]
+    }
+  }
+}
