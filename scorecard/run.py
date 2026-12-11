@@ -47,7 +47,7 @@ def verify_manifest() -> list[str]:
 
 
 def load_scenarios() -> list[dict]:
-    return [json.loads(p.read_text()) for p in sorted((HERE / "scenarios").glob("J*.json"))]
+    return [json.loads(p.read_text()) for p in sorted((HERE / "scenarios").glob("J*.json"), key=lambda p: int(p.stem[1:]))]
 
 
 def _planner_from_spec(spec: str):

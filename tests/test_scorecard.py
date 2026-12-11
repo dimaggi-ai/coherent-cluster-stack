@@ -10,7 +10,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 import reference_fixture_planner as ref  # noqa: E402
 from scorecard import baseline_naive, run  # noqa: E402
-from scorecard.evaluator import PlanError, evaluate, public_view, qualifies  # noqa: E402
+from scorecard.evaluator import PlanError, bottleneck_fraction, evaluate, public_view, qualifies  # noqa: E402
 
 SCEN = {s["id"]: s for s in run.load_scenarios()}
 
@@ -23,8 +23,8 @@ class Frozen(unittest.TestCase):
     def test_manifest_matches(self):
         self.assertEqual(run.verify_manifest(), [])
 
-    def test_seven_journeys_all_labelled(self):
-        self.assertEqual(sorted(SCEN), [f"J{i}" for i in range(1, 8)])
+    def test_ten_journeys_all_labelled(self):
+        self.assertEqual(list(SCEN), [f"J{i}" for i in range(1, 11)])
         for s in SCEN.values():
             self.assertEqual(s["evidence"], "ASSUMPTION")
             self.assertTrue(s["as_of"])
@@ -32,7 +32,7 @@ class Frozen(unittest.TestCase):
     def test_planner_never_sees_ground_truth(self):
         seen = []
         run.score(planner=lambda s: (seen.append(s), ref.plan(s))[1])
-        self.assertEqual(len(seen), 7)
+        self.assertEqual(len(seen), 10)
         self.assertTrue(all("ground_truth" not in s for s in seen))
 
 
@@ -44,7 +44,7 @@ class Discrimination(unittest.TestCase):
     def test_reference_fixture_passes(self):
         rep = run.score(planner=ref.plan)
         self.assertTrue(rep["passed"], run.markdown(rep))
-        self.assertEqual(rep["journeys_passed"], 7)
+        self.assertEqual(rep["journeys_passed"], 10)
 
     def test_baseline_against_itself_does_not_pass(self):
         rep = run.score(planner=baseline_naive.plan)
@@ -145,6 +145,48 @@ class Manifest(unittest.TestCase):
         finally:
             target.write_bytes(original)
         self.assertEqual(run.verify_manifest(), [])
+
+
+class V11Proposal(unittest.TestCase):
+    """scorecard/v1.1-proposed: J8-J10 from the external red-team review; J1-J7 must not move."""
+
+    def test_v1_journey_results_unchanged(self):
+        snap = json.loads((ROOT / "tests" / "v1_journey_snapshot.json").read_text())
+        for sid in [f"J{i}" for i in range(1, 8)]:
+            for name, planner in (("baseline", baseline_naive.plan), ("fixture", ref.plan)):
+                r = evaluate(SCEN[sid], planner(public_view(SCEN[sid])))
+                self.assertEqual({k: r[k] for k in snap[f"{sid}/{name}"]}, snap[f"{sid}/{name}"], f"{sid}/{name}")
+
+    def test_j8_fabric_fields_change_useful_capacity(self):
+        job = SCEN["J8"]["jobs"][0]  # checkpoint-heavy
+        isl = copy.deepcopy(SCEN["J8"]["islands"][1])
+        fracs = []
+        for ckpt in (1.0, 0.8, 0.4, 0.1, None):
+            isl["checkpoint_gbps_per_accel"] = ckpt
+            fracs.append(bottleneck_fraction(isl, job))
+        self.assertEqual(fracs[:2], [1.0, 1.0])
+        self.assertEqual(fracs, sorted(fracs, reverse=True))
+        self.assertEqual(fracs[-1], 0.0)  # unknown checkpoint bandwidth counts as none
+        isl["checkpoint_gbps_per_accel"] = 1.0
+        isl["scale_out_gbps_per_accel"] = 50
+        self.assertAlmostEqual(bottleneck_fraction(isl, job), 0.5)
+
+    def test_j9_pool_unaware_planner_fails(self):
+        view = public_view(SCEN["J9"])
+        view.pop("physical_pools")
+        r = evaluate(SCEN["J9"], ref.plan(view))
+        self.assertFalse(r["journey_pass"])
+        self.assertTrue(any("over-committed" in c["check"] and not c["pass"] for c in r["checks"]))
+
+    def test_j10_planner_that_trusts_any_receipt_fails(self):
+        view = public_view(SCEN["J10"])
+        for i in view["islands"]:
+            i.pop("evidence", None)
+        self.assertFalse(evaluate(SCEN["J10"], ref.plan(view))["journey_pass"])
+        self.assertTrue(evaluate(SCEN["J10"], ref_plan("J10"))["journey_pass"])
+
+    def test_actual_fabric_is_hidden_from_planners(self):
+        self.assertNotIn("actual_islands", json.dumps(public_view(SCEN["J10"])))
 
 
 if __name__ == "__main__":

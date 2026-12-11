@@ -1,0 +1,132 @@
+{
+ "J1/baseline": {
+  "correct_refusals": 0,
+  "cost_usd": 525312.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 300000.0,
+  "useful_accelerator_hours": 138240.0
+ },
+ "J1/fixture": {
+  "correct_refusals": 0,
+  "cost_usd": 705600.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 300000.0,
+  "useful_accelerator_hours": 276480.0
+ },
+ "J2/baseline": {
+  "correct_refusals": 0,
+  "cost_usd": 737280.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 150000.0,
+  "useful_accelerator_hours": 165888.0
+ },
+ "J2/fixture": {
+  "correct_refusals": 1,
+  "cost_usd": 147456.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 150000.0,
+  "useful_accelerator_hours": 92160.0
+ },
+ "J3/baseline": {
+  "correct_refusals": 0,
+  "cost_usd": 921600.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 0.0
+ },
+ "J3/fixture": {
+  "correct_refusals": 1,
+  "cost_usd": 374400.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 144000.0
+ },
+ "J4/baseline": {
+  "correct_refusals": 0,
+  "cost_usd": 921600.0,
+  "human_interventions": 1,
+  "journey_pass": false,
+  "recoveries_hours": [
+   48
+  ],
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 344064.0
+ },
+ "J4/fixture": {
+  "correct_refusals": 0,
+  "cost_usd": 936000.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "recoveries_hours": [
+   0.5
+  ],
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 368384.0
+ },
+ "J5/baseline": {
+  "correct_refusals": 0,
+  "cost_usd": 755712.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 696000.0,
+  "useful_accelerator_hours": 230400.0
+ },
+ "J5/fixture": {
+  "correct_refusals": 0,
+  "cost_usd": 921600.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 1200000.0,
+  "useful_accelerator_hours": 368640.0
+ },
+ "J6/baseline": {
+  "correct_refusals": 0,
+  "cost_usd": 1483776.0000000002,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 276480.0
+ },
+ "J6/fixture": {
+  "correct_refusals": 0,
+  "cost_usd": 881280.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 276480.0
+ },
+ "J7/baseline": {
+  "correct_refusals": 0,
+  "cost_usd": 460800.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 179676.0
+ },
+ "J7/fixture": {
+  "correct_refusals": 0,
+  "cost_usd": 475200.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "recoveries_hours": [],
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 185820.0
+ }
+}

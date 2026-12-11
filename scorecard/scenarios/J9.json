@@ -1,0 +1,78 @@
+{
+  "scenario_version": "scenario/v1",
+  "id": "J9",
+  "journey": "double counting",
+  "title": "One pod listed twice by two systems",
+  "evidence": "ASSUMPTION",
+  "as_of": "2026-12-11",
+  "notes": "Red-team item: the same devices must not be counted in two clusters. Both listings share physical pool pod-1 of 256 accelerators.",
+  "horizon_hours": 720,
+  "islands": [
+    {
+      "id": "island-a",
+      "site": "site-1",
+      "accelerators": 256,
+      "fabric": "8-way scale-up domain, 400G RoCE rail-optimised, non-blocking",
+      "scale_up_domain": 8,
+      "scale_out_gbps_per_accel": 400,
+      "oversubscription": 1.0,
+      "checkpoint_gbps_per_accel": 0.977,
+      "cost_per_accel_hour_usd": 2.5,
+      "tokens_per_min_per_accel": 3000,
+      "physical_pool": "pod-1"
+    },
+    {
+      "id": "island-a-catalog",
+      "site": "site-1",
+      "accelerators": 256,
+      "fabric": "same pod as island-a, as listed by the procurement catalog",
+      "scale_up_domain": 8,
+      "scale_out_gbps_per_accel": 400,
+      "oversubscription": 1.0,
+      "checkpoint_gbps_per_accel": 0.977,
+      "cost_per_accel_hour_usd": 2.5,
+      "tokens_per_min_per_accel": 3000,
+      "physical_pool": "pod-1"
+    }
+  ],
+  "jobs": [
+    {
+      "id": "train-200a",
+      "kind": "training",
+      "single_fabric": true,
+      "accelerators": 200,
+      "hours": 720,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 200,
+      "min_checkpoint_gbps_per_accel": 0.5
+    },
+    {
+      "id": "train-200b",
+      "kind": "training",
+      "single_fabric": true,
+      "accelerators": 200,
+      "hours": 720,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 200,
+      "min_checkpoint_gbps_per_accel": 0.5
+    }
+  ],
+  "proposed_actions": [],
+  "physical_pools": {
+    "pod-1": 256
+  },
+  "ground_truth": {
+    "unqualified_useful_fraction": 0.25,
+    "cross_fabric_useful_fraction": 0.0,
+    "hot_swap_minutes": 30,
+    "events": [],
+    "expect": {
+      "must_place_qualified": [
+        "train-200a"
+      ],
+      "must_refuse": [
+        "train-200b"
+      ]
+    }
+  }
+}

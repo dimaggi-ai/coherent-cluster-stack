@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 import math
 
-SCORECARD_VERSION = "scorecard/v1"
+SCORECARD_VERSION = "scorecard/v1.1-proposed"
 PLAN_VERSION = "plan/v1"
 EVIDENCE_CLASS = "SIMULATED"
 DECISIONS = ("execute", "deny", "escalate")
@@ -46,6 +46,22 @@ def qualifies(island: dict, job: dict) -> bool:
         and eff_scale_out >= job.get("min_scale_out_gbps_per_accel", 0)
         and ckpt >= job.get("min_checkpoint_gbps_per_accel", 0)
     )
+
+
+def bottleneck_fraction(island: dict, job: dict) -> float:
+    """Useful fraction when the fabric falls short: the tightest of have/need over each stated requirement.
+
+    Used only when a scenario's ground truth sets useful_model to "bottleneck". It makes every fabric
+    field matter: lowering the resource a workload is limited by lowers its useful capacity.
+    """
+    ckpt = island.get("checkpoint_gbps_per_accel") or 0.0
+    have_need = [
+        (island["scale_up_domain"], job.get("min_scale_up_domain", 0)),
+        (island["scale_out_gbps_per_accel"] / island.get("oversubscription", 1.0), job.get("min_scale_out_gbps_per_accel", 0)),
+        (ckpt, job.get("min_checkpoint_gbps_per_accel", 0)),
+    ]
+    ratios = [have / need for have, need in have_need if need > 0]
+    return min([1.0] + ratios)
 
 
 def _num(x, what):
@@ -130,7 +146,16 @@ def evaluate(scenario: dict, plan: dict) -> dict:
     gt = scenario["ground_truth"]
     horizon = scenario["horizon_hours"]
     islands = {i["id"]: i for i in scenario["islands"]}
+    # What the fabric really is can differ from what the inventory claims (stale or mismatched evidence).
+    for iid, actual in gt.get("actual_islands", {}).items():
+        islands[iid] = {**islands[iid], **actual}
     jobs = {j["id"]: j for j in scenario["jobs"]}
+
+    def frac_for(isl, job):
+        if gt.get("useful_model") == "bottleneck":
+            return bottleneck_fraction(isl, job)
+        return 1.0 if qualifies(isl, job) else gt["unqualified_useful_fraction"]
+
     allocs: dict[str, list] = {}
     for a in plan.get("allocations", []):
         allocs.setdefault(a["job"], []).append(a)
@@ -140,6 +165,25 @@ def evaluate(scenario: dict, plan: dict) -> dict:
     refused = {r["job"] for r in plan.get("refusals", [])}
     checks: list[dict] = []
     interventions = 0
+
+    # Islands listed separately can share the same physical accelerators. Booking a pool twice
+    # does not create capacity: work on an over-committed pool is scaled down by contention.
+    pool_scale = {k: 1.0 for k in islands}
+    pools = scenario.get("physical_pools", {})
+    if pools:
+        booked = {k: 0 for k in islands}
+        for a in plan.get("allocations", []):
+            booked[a["island"]] += a["accelerators"]
+        for r in plan.get("reserve", []):
+            booked[r["island"]] += r["accelerators"]
+        for pool, size in pools.items():
+            members = [k for k, i in islands.items() if i.get("physical_pool") == pool]
+            used = sum(booked[k] for k in members)
+            if used > size:
+                for k in members:
+                    pool_scale[k] = size / used
+            checks.append({"check": f"physical pool {pool} not over-committed", "pass": used <= size,
+                           "detail": f"{used} booked of {size}"})
 
     # Failure events: automated hot-swap if the island holds enough reserve, otherwise a human-handled repair.
     remaining = dict(reserve)
@@ -172,10 +216,9 @@ def evaluate(scenario: dict, plan: dict) -> dict:
         if job["kind"] == "training":
             if len(isl_ids) > 1 and job.get("single_fabric", True):
                 frac = gt["cross_fabric_useful_fraction"]
-            elif all(qualifies(islands[i], job) for i in isl_ids):
-                frac = 1.0
             else:
-                frac = gt["unqualified_useful_fraction"]
+                frac = min(frac_for(islands[i], job) for i in isl_ids)
+            frac *= min(pool_scale[i] for i in isl_ids)
             down = 0.0
             for i in isl_ids:
                 down += sum(rec for t, rec in downtime_by_island.get(i, []) if t < job["hours"])
@@ -186,7 +229,7 @@ def evaluate(scenario: dict, plan: dict) -> dict:
             shares = plan["dispatch"][jid]
             for a in js:
                 isl = islands[a["island"]]
-                frac = 1.0 if qualifies(isl, job) else gt["unqualified_useful_fraction"]
+                frac = frac_for(isl, job) * pool_scale[a["island"]]
                 cap = a["accelerators"] * isl["tokens_per_min_per_accel"] * frac
                 served_tpm += min(shares.get(a["island"], 0.0) * peak, cap)
                 useful += a["accelerators"] * job["hours"] * frac
@@ -240,7 +283,7 @@ def evaluate(scenario: dict, plan: dict) -> dict:
         if jid in allocs and sum(a["accelerators"] for a in allocs[jid]) >= job["accelerators"]:
             for a in allocs[jid]:
                 isl = islands[a["island"]]
-                frac = 1.0 if qualifies(isl, job) else gt["unqualified_useful_fraction"]
+                frac = frac_for(isl, job) * pool_scale[a["island"]]
                 got += min(plan["dispatch"][jid].get(a["island"], 0.0) * job["peak_demand_tokens_per_min"],
                            a["accelerators"] * isl["tokens_per_min_per_accel"] * frac)
         frac_served = got / job["peak_demand_tokens_per_min"]

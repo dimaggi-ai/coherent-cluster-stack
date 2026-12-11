@@ -21,7 +21,7 @@ Needs Python 3.10 or later and nothing else.
 
 ```bash
 git clone https://github.com/dimaggi-ai/coherent-cluster-stack && cd coherent-cluster-stack
-python3 -m unittest tests.test_scorecard          # 22 tests
+python3 -m unittest tests.test_scorecard          # 27 tests
 python3 -m scorecard.run                           # baseline: the naive raw-accelerator planner
 PYTHONPATH=tests:. python3 -m scorecard.run --planner reference_fixture_planner:plan   # shows the scorecard separates planners
 ```
@@ -67,6 +67,20 @@ Six metrics, in [`metrics.json`](metrics.json):
 | Refused-bad-capacity rate | 0% | 100% |
 | Human interventions per journey | 0.14 | 0 |
 | Journeys passed | 0 / 7 | 7 / 7 |
+
+### v1.1 (proposed, needs the technical acceptor's decision)
+
+v1.1 adds three journeys from an external red-team review. J1–J7 give identical results under both versions; a snapshot test enforces this.
+
+| Journey | What it tests |
+|---|---|
+| J8 bottleneck sensitivity | Fabric fields must change useful capacity. Under the bottleneck model, the useful fraction is the tightest have/need ratio across scale-up domain, scale-out bandwidth per accelerator and checkpoint bandwidth. |
+| J9 double counting | Two listings of the same physical pod do not add up to twice the capacity. Booking a pool twice scales the work on it down. |
+| J10 stale or mismatched evidence | A cheaper island's measurement receipt is 21 months old and names another cluster. Its real fabric, hidden from planners, is 100G at 3:1. |
+
+**Results with v1.1 (SIMULATED):**
+- The naive baseline passes 0 of 10 journeys. The reference fixture passes 10 of 10 and wins 6 of 6 metrics.
+- A fixture that ignores physical pools fails J9, and one that trusts any receipt fails J10.
 
 ### How it resists gaming
 
