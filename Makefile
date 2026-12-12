@@ -1,12 +1,15 @@
 PYTHON ?= python3
 
-.PHONY: test demo lint scorecard clean
+.PHONY: test demo lint scorecard m2-demo clean
 
 test:
 	PYTHONPATH=src:. $(PYTHON) -m unittest discover -s tests -v
 
 demo:
 	PYTHONPATH=src $(PYTHON) -m coherent_cluster_stack.cli demo
+
+m2-demo:
+	PYTHONPATH=src:. $(PYTHON) -m coherent_cluster_stack.m2_harness --mode offline
 
 lint:
 	PYTHONPATH=src $(PYTHON) -m coherent_cluster_stack.cli validate-schemas

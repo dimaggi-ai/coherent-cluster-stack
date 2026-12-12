@@ -1,0 +1,17 @@
+{
+  "schema_version": "m2-bom/v1",
+  "as_of": "2026-12-12",
+  "note": "Verified OSI-licensed open-source pins for the M2 Docker emulation harness. Evidence measured in Docker is labelled EMULATED-MEASURED, never production.",
+  "components": [
+    {"name": "kind", "version": "v0.33.0", "commit": "407a9675e6d9af1200b5f57f9ca52ec6cdacce74", "license": "Apache-2.0", "role": "Kubernetes-in-Docker control plane (k8s 1.36.4 node image)"},
+    {"name": "kwok", "version": "v0.8.0", "commit": "156033d7df7ea0e09cea82b715fe566ea68aeeb4", "license": "Apache-2.0", "role": "Fake node lifecycle controller (pod Running is scheduling evidence, not workload evidence)"},
+    {"name": "kueue", "version": "v0.21.1", "commit": "a7e72c60ba764aac3bf3cd6867ec3deeae33fd58", "license": "Apache-2.0", "role": "Topology-aware job admission controller"},
+    {"name": "fake-gpu-operator", "version": "v0.2.1", "commit": "0901c8fc9c235e5b2ef8a2876fb89db1f7af23f4", "license": "MIT", "role": "Synthetic GPU device-plugin advertisements"},
+    {"name": "containerlab", "version": "v0.83.0", "commit": "fb20edd45b648cf6ae17aa2d90e5f30450bd43a1", "license": "BSD-3-Clause", "role": "Linux netns/veth leaf-spine fabric topology harness"},
+    {"name": "frr", "version": "10.7.1", "commit": "f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1", "license": "GPL-2.0-or-later", "image": "quay.io/frrouting/frr:10.7.1", "role": "Leaf-spine BGP/ECMP routing container"},
+    {"name": "prometheus", "version": "v3.17.0", "commit": "09044a3c117f4690a75518ae0ef591a9c7181939", "license": "Apache-2.0", "image": "prom/prometheus:v3.17.0", "role": "Observability scraper with explicit evidence_class metric labels"},
+    {"name": "astra-sim", "version": "4ce9ecf", "commit": "4ce9ecfe746a3ee5fe47559a11d91644d641fa7f", "license": "MIT", "role": "Analytical collective communication simulator (SIMULATED)"},
+    {"name": "chakra", "version": "v0.0.4", "commit": "8b20269327725ad078483ce85d5f6dbb1cbfa611", "license": "Apache-2.0", "role": "Execution trace schema"},
+    {"name": "vidur", "version": "abae7f6", "commit": "abae7f63aa857300f5cdc6f5e0d27860cd24721b", "license": "MIT", "role": "At-scale LLM serving simulator (SIMULATED)"}
+  ]
+}
