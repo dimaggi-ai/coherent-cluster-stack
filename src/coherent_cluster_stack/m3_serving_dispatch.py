@@ -619,6 +619,7 @@ def serve_m3_http(
     port: int = 9401,
     serve_seconds: int = 10,
     gate: Optional[ToolGuardGate] = None,
+    ready_event: Any = None,
 ) -> None:
     """Serve /metrics, /m3/j5, and Tool-Guarded POST /v1/completions for Docker smoke tests."""
     metrics_payload = render_m3_prometheus_metrics(report).encode("utf-8")
@@ -729,6 +730,8 @@ def serve_m3_http(
 
     server = HTTPServer(("0.0.0.0", port), _Handler)
     server.timeout = 0.5
+    if ready_event is not None:
+        ready_event.set()
     deadline = time.monotonic() + serve_seconds
     while time.monotonic() < deadline:
         server.handle_request()

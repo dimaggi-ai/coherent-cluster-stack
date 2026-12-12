@@ -120,12 +120,14 @@ class TestM3ServingDispatch(unittest.TestCase):
         backend = CpuRealTokenBackend(hidden_dim=16, seed=3)
         report = dispatch_serving_spike(spike_tpm_demand=420_000.0, backend=backend)
         port = 19402
+        ready = threading.Event()
         t = threading.Thread(
             target=serve_m3_http,
-            kwargs={"report": report, "backend": backend, "port": port, "serve_seconds": 3},
+            kwargs={"report": report, "backend": backend, "port": port, "serve_seconds": 3, "ready_event": ready},
             daemon=True,
         )
         t.start()
+        self.assertTrue(ready.wait(timeout=5.0))
         try:
             # 1. Valid request succeeds and returns observed usage + receipt
             client = OpenAICompatibleHttpBackend(f"http://127.0.0.1:{port}", model="cpu-tiny-decode-v1")
