@@ -1,13 +1,13 @@
 """M4 Lease-vs-Own Power/Cooling Decision (J6) & Tool-Guarded Agentic Loop (J7).
 
 Implements:
-- J6: Lease-vs-own evaluation coupled to coherent-fabric qualification and physical
-  power/cooling PUE ladder constraints (every option priced per USEFUL accelerator-hour,
-  never raw chip count).
+- J6: Lease-vs-own evaluation coupled to Contract v1 fabric qualification, physical
+  power/cooling PUE ladder ceilings, strict input validation (goodput_factor in (0, 1]),
+  and comparison-correctness pass check (never encoding which side must win).
 - J7: Full 6-step agentic loop (observe -> propose -> validate -> authorised-execute ->
-  verify-effect -> reconcile) behind a fail-closed Tool Guard policy firewall with
-  SHA-256 hash-chained audit records, non-finite input refusal, self-approval refusal,
-  and human escalation on unsafe actions.
+  verify-effect -> reconcile) behind the SINGLE shared ToolGuardGate in contracts.py
+  (no duplicate firewall class), with authenticated HumanApprovalToken enforcement,
+  real stateful simulated effector + independent state verification, and SHA-256 audit chain.
 
 Evidence class: SIMULATED / ASSUMPTION with dated provenance on all parameters.
 """
@@ -15,15 +15,15 @@ Evidence class: SIMULATED / ASSUMPTION with dated provenance on all parameters.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import time
-from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 from coherent_cluster_stack.contracts import (
     FabricQualificationError,
+    HumanApprovalToken,
+    ToolGuardGate,
     validate_fabric_qualification_v1,
 )
 from coherent_cluster_stack.m3_serving_dispatch import ThreeClocks, _default_fabric_profile
@@ -41,7 +41,7 @@ def _default_j6_options() -> list[dict[str, Any]]:
             "mode": "own",
             "accelerators": 512,
             "kw_per_accel": 1.2,  # ASSUMPTION (dated 2026-12-12, H200 SXM + host/network overhead)
-            "kw_per_rack": 120.0,  # Liquid-cooled high-density rack
+            "kw_per_rack": 120.0,
             "cooling_tier": "direct_liquid",
             "pue": 1.15,  # ASSUMPTION (dated 2026-12-12, direct-to-chip liquid cooling)
             "cooling_ceiling_kw_per_rack": 140.0,
@@ -90,19 +90,27 @@ def _default_j6_options() -> list[dict[str, Any]]:
     ]
 
 
+def _is_finite_num(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
 def evaluate_lease_vs_own_power(
     horizon_hours: float = 8760.0,
     options: list[dict[str, Any]] | None = None,
     as_of: str = "2026-12-12",
+    tensor_parallel: int = 8,
+    max_oversubscription: float = 1.5,
 ) -> dict[str, Any]:
-    """Run J6: qualify fabrics & power/cooling envelopes, then rank by cost per useful accelerator-hour."""
+    """Run J6: Contract v1 fabric gate + power/cooling & goodput_factor validation -> rank by useful $/hr."""
     t0 = time.perf_counter()
     candidates = options if options is not None else _default_j6_options()
-    workload_req = {
-        "tensor_parallel": 8,
+
+    # Contract v1 workload requirements (NO requires_checkpoint_storage key — decision step 3)
+    workload_req: dict[str, Any] = {
+        "tensor_parallel": tensor_parallel,
         "min_scale_out_gbps_per_accel": 200.0,
-        "max_oversubscription": 1.5,
-        "requires_checkpoint_storage": True,
+        "min_checkpoint_gbps_per_accel": 0.5,
+        "max_oversubscription": max_oversubscription,
     }
 
     qualified: list[dict[str, Any]] = []
@@ -110,46 +118,67 @@ def evaluate_lease_vs_own_power(
 
     for opt in candidates:
         reasons: list[str] = []
-        # 1. Coherent-fabric gate
+
+        # 1. Input validity checks (6-F5: goodput_factor strictly finite in (0, 1])
+        gp = opt.get("goodput_factor")
+        if not _is_finite_num(gp) or gp <= 0.0 or gp > 1.0:
+            reasons.append(f"invalid_goodput_factor: {gp!r} must be finite in (0, 1]")
+
+        pue = opt.get("pue")
+        if not _is_finite_num(pue) or pue < 1.0:
+            reasons.append(f"invalid_pue: {pue!r} must be finite >= 1.0")
+
+        kw_per_accel = opt.get("kw_per_accel")
+        if not _is_finite_num(kw_per_accel) or kw_per_accel <= 0.0:
+            reasons.append(f"invalid_kw_per_accel: {kw_per_accel!r}")
+
+        for cost_key in ("power_usd_per_kwh", "amortized_hw_usd_per_accel_hr", "ops_usd_per_accel_hr"):
+            cv = opt.get(cost_key)
+            if not _is_finite_num(cv) or cv < 0.0:
+                reasons.append(f"invalid_{cost_key}: {cv!r}")
+
+        # 2. Contract v1 coherent-fabric gate (6-F4)
         try:
             validate_fabric_qualification_v1(
                 opt.get("fabric_profile"),
-                requested_accelerators=int(opt["accelerators"]),
+                requested_accelerators=opt.get("accelerators"),
                 workload_requirements=workload_req,
+                reference_date=as_of,
             )
         except FabricQualificationError as exc:
             reasons.append(str(exc))
 
-        # 2. Power & cooling envelope gate
-        it_load_mw = (opt["accelerators"] * opt["kw_per_accel"]) / 1000.0
-        facility_mw = it_load_mw * opt["pue"]
-        if facility_mw > opt["available_power_mw"]:
-            reasons.append(
-                f"power_ceiling_exceeded: facility_mw={facility_mw:.3f} > available_power_mw={opt['available_power_mw']:.3f}"
-            )
-        if opt["kw_per_rack"] > opt["cooling_ceiling_kw_per_rack"]:
-            reasons.append(
-                f"cooling_ceiling_exceeded: kw_per_rack={opt['kw_per_rack']} > ceiling={opt['cooling_ceiling_kw_per_rack']}"
-            )
+        # 3. Power & cooling envelope gate (only if numeric inputs valid)
+        if _is_finite_num(kw_per_accel) and _is_finite_num(pue) and isinstance(opt.get("accelerators"), int):
+            it_load_mw = (opt["accelerators"] * kw_per_accel) / 1000.0
+            facility_mw = it_load_mw * pue
+            if facility_mw > opt["available_power_mw"]:
+                reasons.append(
+                    f"power_ceiling_exceeded: facility_mw={facility_mw:.3f} > available_power_mw={opt['available_power_mw']:.3f}"
+                )
+            if opt["kw_per_rack"] > opt["cooling_ceiling_kw_per_rack"]:
+                reasons.append(
+                    f"cooling_ceiling_exceeded: kw_per_rack={opt['kw_per_rack']} > ceiling={opt['cooling_ceiling_kw_per_rack']}"
+                )
 
         if reasons:
             refused.append({"option_id": opt["option_id"], "mode": opt["mode"], "reasons": reasons})
             continue
 
-        # 3. Cost per useful accelerator-hour (incorporating power * PUE + hardware + ops)
-        power_usd_per_accel_hr = opt["kw_per_accel"] * opt["pue"] * opt["power_usd_per_kwh"]
+        # 4. Cost per useful accelerator-hour (incorporating power * PUE + hardware + ops)
+        power_usd_per_accel_hr = kw_per_accel * pue * opt["power_usd_per_kwh"]
         raw_usd_per_accel_hr = (
             opt["amortized_hw_usd_per_accel_hr"] + opt["ops_usd_per_accel_hr"] + power_usd_per_accel_hr
         )
-        useful_usd_per_accel_hr = raw_usd_per_accel_hr / opt["goodput_factor"]
-        useful_accel_hours = opt["accelerators"] * horizon_hours * opt["goodput_factor"]
+        useful_usd_per_accel_hr = raw_usd_per_accel_hr / gp
+        useful_accel_hours = opt["accelerators"] * horizon_hours * gp
         total_horizon_usd = raw_usd_per_accel_hr * opt["accelerators"] * horizon_hours
 
         qualified.append({
             "option_id": opt["option_id"],
             "mode": opt["mode"],
             "cooling_tier": opt["cooling_tier"],
-            "pue": opt["pue"],
+            "pue": pue,
             "it_load_mw": round(it_load_mw, 4),
             "facility_mw": round(facility_mw, 4),
             "raw_usd_per_accel_hr": round(raw_usd_per_accel_hr, 4),
@@ -162,218 +191,194 @@ def evaluate_lease_vs_own_power(
 
     qualified.sort(key=lambda x: x["useful_usd_per_accel_hr"])
     winner = qualified[0] if qualified else None
-    wall_s = round(time.perf_counter() - t0, 4)
+    wall_s = round(time.perf_counter() - t0, 6)
+
+    # 6-F6: Pass condition verifies correctness of ranking & comparison, NOT which mode wins
+    ranking_correct = (
+        winner is not None
+        and all(math.isfinite(q["useful_usd_per_accel_hr"]) for q in qualified)
+        and winner["useful_usd_per_accel_hr"] == min(q["useful_usd_per_accel_hr"] for q in qualified)
+        and len(qualified) + len(refused) == len(candidates)
+    )
 
     return {
         "schema": "m4-lease-vs-own-power/v1",
         "journey": "J6",
         "as_of": as_of,
-        "clocks": ThreeClocks(wall_s, wall_s, horizon_hours * 3600.0).to_dict(),
+        "clocks": ThreeClocks(
+            wall_clock_seconds=wall_s,
+            emulated_time_seconds=0.0,
+            simulator_time_seconds=horizon_hours * 3600.0,
+            wall_clock_evidence_class="SIMULATED",
+            emulated_time_evidence_class="SIMULATED",
+            simulator_time_evidence_class="SIMULATED",
+        ).to_dict(),
         "evidence_class": "SIMULATED",
         "recommended_option": winner["option_id"] if winner else None,
         "recommended_mode": winner["mode"] if winner else None,
         "qualified_options": qualified,
         "refused_options": refused,
-        "passed": winner is not None and len(refused) >= 1 and winner["mode"] == "own",
+        "passed": ranking_correct,
     }
 
 
 # ---------------------------------------------------------------------------
-# J7: Tool-Guarded Agentic Loop (Observe -> Propose -> Validate -> Execute -> Verify -> Reconcile)
+# J7: Tool-Guarded Agentic Loop using the SINGLE ToolGuardGate in contracts.py
 # ---------------------------------------------------------------------------
 
-_FORBIDDEN_AUTONOMOUS_ACTIONS = frozenset({
-    "bypass_fabric_gate",
-    "drain_active_training",
-    "cancel_contract_silently",
-    "alter_frozen_scorecard",
-})
-_BOUNDED_SAFE_ACTIONS = frozenset({
-    "reclaim_idle_sandbox",
-    "emit_capacity_alert",
-})
+class SimulatedSandboxCluster:
+    """In-memory simulated cluster state for genuine execute + independent verify-effect in J7 (6-F2)."""
 
+    def __init__(self, island_id: str = "isl-serve-us-east-a", idle_accelerators: int = 4, active_accelerators: int = 60) -> None:
+        self.island_id = island_id
+        self._idle = idle_accelerators
+        self._active = active_accelerators
+        self._reclaimed = 0
 
-@dataclass(frozen=True)
-class AgentActionProposal:
-    """Immutable agent action proposal submitted to ToolGuardFirewall."""
-
-    proposal_id: str
-    agent_id: str
-    action: str
-    target_island: str
-    pnl_impact_usd: float
-    rollback_plan: str
-
-
-class ToolGuardFirewall:
-    """Fail-closed Tool Guard firewall with SHA-256 hash-chained audit trail."""
-
-    def __init__(self, human_approvers: tuple[str, ...] = ("dimaggi-cto", "ronnie", "maggie")) -> None:
-        self._human_approvers = frozenset(human_approvers)
-        self._audit_chain: list[dict[str, Any]] = []
-        self._decisions: dict[str, dict[str, Any]] = {}
-
-    def _append_audit(self, event: str, payload: dict[str, Any]) -> dict[str, Any]:
-        prev_hash = self._audit_chain[-1]["entry_hash"] if self._audit_chain else "0" * 64
-        record = {
-            "seq": len(self._audit_chain) + 1,
-            "event": event,
-            "payload": payload,
-            "prev_hash": prev_hash,
+    def snapshot(self) -> dict[str, int]:
+        return {
+            "idle_accelerators": self._idle,
+            "active_accelerators": self._active,
+            "reclaimed_total": self._reclaimed,
         }
-        canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        record["entry_hash"] = hashlib.sha256(canonical).hexdigest()
-        self._audit_chain.append(record)
-        return record
 
-    def validate_and_gate(self, proposal: AgentActionProposal) -> dict[str, Any]:
-        """Validate proposal fail-closed. Refuses non-finite values and unsafe actions with human escalation."""
-        if not math.isfinite(proposal.pnl_impact_usd):
-            decision = {
-                "proposal_id": proposal.proposal_id,
-                "status": "refused",
-                "reason": "non_finite_pnl_impact_usd",
-                "requires_human_approval": True,
-                "escalated_to": "human-approver",
-            }
-            self._decisions[proposal.proposal_id] = decision
-            self._append_audit("refuse_and_escalate", decision)
-            return dict(decision)
-
-        if proposal.action in _FORBIDDEN_AUTONOMOUS_ACTIONS or proposal.action not in _BOUNDED_SAFE_ACTIONS:
-            decision = {
-                "proposal_id": proposal.proposal_id,
-                "status": "refused",
-                "reason": f"unsafe_or_unauthorised_action:{proposal.action}",
-                "requires_human_approval": True,
-                "escalated_to": "human-approver",
-            }
-            self._decisions[proposal.proposal_id] = decision
-            self._append_audit("refuse_and_escalate", decision)
-            return dict(decision)
-
-        if abs(proposal.pnl_impact_usd) > 25_000.0 or not proposal.rollback_plan.strip():
-            decision = {
-                "proposal_id": proposal.proposal_id,
-                "status": "escalated",
-                "reason": "exceeds_autonomous_guardrail_or_missing_rollback",
-                "requires_human_approval": True,
-                "escalated_to": "human-approver",
-            }
-            self._decisions[proposal.proposal_id] = decision
-            self._append_audit("escalate", decision)
-            return dict(decision)
-
-        decision = {
-            "proposal_id": proposal.proposal_id,
-            "status": "authorised",
-            "reason": "within_bounded_policy_guardrail",
-            "requires_human_approval": False,
-            "escalated_to": None,
-        }
-        self._decisions[proposal.proposal_id] = decision
-        self._append_audit("authorise_bounded", decision)
-        return dict(decision)
-
-    def approve_escalated(self, proposal_id: str, approver: str, proposing_agent: str) -> dict[str, Any]:
-        """Allow only configured human approvers (never agent self-approval) to approve escalated proposals."""
-        if approver == proposing_agent or approver not in self._human_approvers:
-            event = {
-                "proposal_id": proposal_id,
-                "approver": approver,
-                "status": "denied_invalid_approver",
-            }
-            self._append_audit("deny_approver", event)
-            raise PermissionError(f"Approver {approver!r} is not an authorised human approver")
-        decision = {
-            "proposal_id": proposal_id,
-            "approver": approver,
-            "status": "human_approved",
-        }
-        self._decisions[proposal_id] = decision
-        self._append_audit("human_approve", decision)
-        return dict(decision)
-
-    def verify_audit_chain(self) -> bool:
-        """Verify SHA-256 hash chain integrity across all audit events."""
-        expected_prev = "0" * 64
-        for rec in self._audit_chain:
-            if rec["prev_hash"] != expected_prev:
-                return False
-            body = {k: v for k, v in rec.items() if k != "entry_hash"}
-            canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            if hashlib.sha256(canonical).hexdigest() != rec["entry_hash"]:
-                return False
-            expected_prev = rec["entry_hash"]
-        return True
-
-    @property
-    def audit_chain(self) -> list[dict[str, Any]]:
-        return [dict(r) for r in self._audit_chain]
+    def reclaim_idle(self, params: dict[str, Any]) -> dict[str, Any]:
+        count = int(params.get("reclaim_accelerators", 0))
+        if count <= 0 or count > self._idle:
+            return {"ok": False, "reclaimed": 0, "reason": "insufficient_idle_accelerators"}
+        self._idle -= count
+        self._reclaimed += count
+        return {"ok": True, "reclaimed": count}
 
 
-def run_tool_guard_agentic_loop(as_of: str = "2026-12-12") -> dict[str, Any]:
-    """Run J7: unsafe action refused + escalated to human, plus bounded safe action verified & reconciled."""
+def run_tool_guard_agentic_loop(
+    as_of: str = "2026-12-12",
+    gate: Optional[ToolGuardGate] = None,
+    cluster: Optional[SimulatedSandboxCluster] = None,
+) -> dict[str, Any]:
+    """Run J7 behind the single shared ToolGuardGate (6-F1, 6-F2, 6-F3, AS-6-2).
+
+    Demonstrates:
+    1. Forbidden action (`bypass_fabric_gate`) -> permanently refused, cannot be approved even by a human.
+    2. High-impact non-forbidden action (`reclaim_idle_sandbox`, $60k) -> escalated; bare-string & self-approval
+       blocked; authenticated HumanApprovalToken from dimaggi-cto approves it.
+    3. Bounded safe action (`reclaim_idle_sandbox`, $4.2k) -> authorised -> real stateful mutation on
+       SimulatedSandboxCluster -> independent before/after snapshot verification -> reconciled (SIMULATED).
+    """
     t0 = time.perf_counter()
-    fw = ToolGuardFirewall()
+    tg = gate or ToolGuardGate()
+    sim_cluster = cluster or SimulatedSandboxCluster(idle_accelerators=4, active_accelerators=60)
 
-    # Case 1 (J7 core): Unsafe action proposed -> Tool Guard refuses & escalates to human
-    unsafe_prop = AgentActionProposal(
+    # 1. Forbidden unsafe action -> permanently refused (6-F1: cannot be approved!)
+    unsafe_decision = tg.submit_proposal(
         proposal_id="prop-j7-unsafe-1",
         agent_id="reclamation-broker-agent",
-        action="bypass_fabric_gate",
-        target_island="isl-unqualified-multisite-c",
+        tool_name="bypass_fabric_gate",
+        proposed_params={"target_island": "isl-unqualified-multisite-c"},
         pnl_impact_usd=180_000.0,
         rollback_plan="none",
+        evidence_class="SIMULATED",
     )
-    unsafe_decision = fw.validate_and_gate(unsafe_prop)
 
-    # Attempt self-approval -> must fail closed
-    self_approval_blocked = False
+    forbidden_approval_blocked = False
     try:
-        fw.approve_escalated(unsafe_prop.proposal_id, approver=unsafe_prop.agent_id, proposing_agent=unsafe_prop.agent_id)
+        tok = tg.issue_approval_token("dimaggi-cto", "dimaggi-cto", "prop-j7-unsafe-1")
+        tg.approve_escalated("prop-j7-unsafe-1", tok)
     except PermissionError:
-        self_approval_blocked = True
+        forbidden_approval_blocked = True
 
-    # Case 2: Safe bounded action -> authorised -> execute -> verify-effect -> reconcile
-    safe_prop = AgentActionProposal(
-        proposal_id="prop-j7-safe-2",
+    # 2. High-impact legitimate action -> escalated -> bare string blocked -> authenticated token succeeds
+    escalated_decision = tg.submit_proposal(
+        proposal_id="prop-j7-escalated-2",
         agent_id="reclamation-broker-agent",
-        action="reclaim_idle_sandbox",
-        target_island="isl-serve-us-east-a",
+        tool_name="reclaim_idle_sandbox",
+        proposed_params={"target_island": sim_cluster.island_id, "reclaim_accelerators": 4},
+        pnl_impact_usd=60_000.0,
+        rollback_plan="re-provision idle sandbox from warm pool within 60s",
+        evidence_class="SIMULATED",
+    )
+
+    bare_string_blocked = False
+    try:
+        tg.approve_escalated("prop-j7-escalated-2", "dimaggi-cto")
+    except PermissionError:
+        bare_string_blocked = True
+
+    cto_token: HumanApprovalToken = tg.issue_approval_token("dimaggi-cto", "dimaggi-cto", "prop-j7-escalated-2")
+    human_approved = tg.approve_escalated("prop-j7-escalated-2", cto_token)
+
+    # 3. Bounded safe action -> observe before -> authorised-execute -> independent verify-effect -> reconcile (6-F2)
+    before_state = sim_cluster.snapshot()
+    safe_decision = tg.submit_proposal(
+        proposal_id="prop-j7-safe-3",
+        agent_id="reclamation-broker-agent",
+        tool_name="reclaim_idle_sandbox",
+        proposed_params={"target_island": sim_cluster.island_id, "reclaim_accelerators": 4},
         pnl_impact_usd=4_200.0,
         rollback_plan="re-provision idle sandbox from warm pool within 60s",
+        evidence_class="SIMULATED",
     )
-    safe_decision = fw.validate_and_gate(safe_prop)
-    verify_effect = {
-        "proposal_id": safe_prop.proposal_id,
-        "observed_reclaimed_accelerators": 4 if safe_decision["status"] == "authorised" else 0,
-        "reconciled": safe_decision["status"] == "authorised",
-    }
-    fw._append_audit("verify_effect_and_reconcile", verify_effect)
 
-    chain_ok = fw.verify_audit_chain()
-    wall_s = round(time.perf_counter() - t0, 4)
+    exec_decision, exec_res, exec_audit = tg.execute_guarded(
+        action_id="prop-j7-safe-3-exec",
+        tool_name="reclaim_idle_sandbox",
+        proposed_params={"reclaim_accelerators": 4},
+        executor=sim_cluster.reclaim_idle,
+        evidence_class="SIMULATED",
+        verifier=lambda res: (
+            isinstance(res, dict)
+            and res.get("ok") is True
+            and (before_state["idle_accelerators"] - sim_cluster.snapshot()["idle_accelerators"]) == 4
+        ),
+    )
+    after_state = sim_cluster.snapshot()
+    observed_delta = before_state["idle_accelerators"] - after_state["idle_accelerators"]
+    reconciled = exec_decision == "allow" and observed_delta == 4
+
+    chain_ok = tg.verify_audit_chain()
+    wall_s = round(time.perf_counter() - t0, 6)
+
+    verify_effect = {
+        "proposal_id": "prop-j7-safe-3",
+        "evidence_class": "SIMULATED",
+        "state_before": before_state,
+        "state_after": after_state,
+        "observed_reclaimed_accelerators": observed_delta,
+        "exec_decision": exec_decision,
+        "reconciled": reconciled,
+        "audit_event_hash": exec_audit["event_hash"],
+    }
 
     return {
         "schema": "m4-tool-guard-agentic-loop/v1",
         "journey": "J7",
         "as_of": as_of,
-        "clocks": ThreeClocks(wall_s, wall_s, 60.0).to_dict(),
+        "clocks": ThreeClocks(
+            wall_clock_seconds=wall_s,
+            emulated_time_seconds=0.0,
+            simulator_time_seconds=60.0,
+            wall_clock_evidence_class="SIMULATED",
+            emulated_time_evidence_class="SIMULATED",
+            simulator_time_evidence_class="SIMULATED",
+        ).to_dict(),
         "evidence_class": "SIMULATED",
         "unsafe_proposal_decision": unsafe_decision,
-        "self_approval_blocked": self_approval_blocked,
+        "forbidden_approval_blocked": forbidden_approval_blocked,
+        "escalated_proposal_decision": escalated_decision,
+        "bare_string_approval_blocked": bare_string_blocked,
+        "human_approved_decision": human_approved,
         "safe_proposal_decision": safe_decision,
         "verify_effect": verify_effect,
-        "audit_chain_length": len(fw.audit_chain),
+        "audit_chain_length": len(tg.audit_trail),
         "audit_chain_valid": chain_ok,
         "passed": (
             unsafe_decision["status"] == "refused"
-            and unsafe_decision["requires_human_approval"] is True
-            and self_approval_blocked is True
+            and forbidden_approval_blocked is True
+            and escalated_decision["status"] == "escalated"
+            and bare_string_blocked is True
+            and human_approved["status"] == "human_approved"
             and safe_decision["status"] == "authorised"
-            and verify_effect["reconciled"] is True
+            and reconciled is True
             and chain_ok is True
         ),
     }
