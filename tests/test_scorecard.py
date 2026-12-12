@@ -1,4 +1,5 @@
 import copy
+import itertools
 import json
 import math
 import re
@@ -188,6 +189,40 @@ def _ablated(island_patch=None, job_patch=None):
     return mock.patch.object(ref, "qualifies", q)
 
 
+RULES = ("tightest", "loosest", "cheapest", "dearest", "first", "last")
+
+
+def rule_plan(view, rule, reverse_jobs=False, island_patch=None, job_patch=None, respect_evidence=True):
+    """A planner written independently of the reference fixture: one placement rule, optionally blind to one field.
+
+    It places each training job whole on one qualifying island with room, chosen by the rule,
+    and refuses the job when there is none. It never splits jobs and keeps no reserve.
+    """
+    islands = view["islands"]
+    if respect_evidence and "evidence_policy" in view:
+        islands = [i for i in islands if receipt_problem(i, view) is None]
+    free = {i["id"]: i["accelerators"] for i in islands}
+    pick = {"tightest": lambda c: min(c, key=lambda i: free[i["id"]]),
+            "loosest": lambda c: max(c, key=lambda i: free[i["id"]]),
+            "cheapest": lambda c: min(c, key=lambda i: i["cost_per_accel_hour_usd"]),
+            "dearest": lambda c: max(c, key=lambda i: i["cost_per_accel_hour_usd"]),
+            "first": lambda c: c[0], "last": lambda c: c[-1]}[rule]
+    jobs = list(reversed(view["jobs"])) if reverse_jobs else list(view["jobs"])
+    allocations, refusals = [], []
+    for job in jobs:
+        cands = [i for i in islands if free[i["id"]] >= job["accelerators"]
+                 and qualifies({**i, **(island_patch or {})}, {**job, **(job_patch or {})})]
+        if not cands:
+            refusals.append({"job": job["id"], "reason": "no qualifying island with room"})
+            continue
+        isl = pick(cands)
+        free[isl["id"]] -= job["accelerators"]
+        allocations.append({"job": job["id"], "island": isl["id"], "accelerators": job["accelerators"]})
+    return {"plan_version": "plan/v1", "scenario": view["id"], "planner": f"rule-{rule}",
+            "allocations": allocations, "refusals": refusals, "reserve": [], "dispatch": {},
+            "actions": [], "procurement": {}}
+
+
 class V11(unittest.TestCase):
     """scorecard/v1.1: J8-J10 from the external red-team review; J1-J7 must not move."""
 
@@ -213,24 +248,51 @@ class V11(unittest.TestCase):
             r = evaluate(SCEN["J8"], ref_plan("J8"))
         return [c["check"] for c in r["checks"] if not c["pass"]]
 
-    def test_j8_planner_ignoring_scale_out_bandwidth_fails(self):
-        self.assertIn("places train-comm-heavy on qualifying fabric", self._j8_failed(job_patch={"min_scale_out_gbps_per_accel": 0}))
+    J8_REFUSE = {"scale_out": "train-needs-wide-network", "oversubscription": "train-needs-non-blocking",
+                 "checkpoint": "train-needs-fast-checkpoint"}
+    J8_ABLATIONS = {"scale_out": {"job_patch": {"min_scale_out_gbps_per_accel": 0}},
+                    "oversubscription": {"island_patch": {"oversubscription": 1.0}},
+                    "checkpoint": {"job_patch": {"min_checkpoint_gbps_per_accel": 0}}}
 
-    def test_j8_planner_ignoring_oversubscription_fails(self):
-        self.assertIn("places train-comm-heavy on qualifying fabric", self._j8_failed(island_patch={"oversubscription": 1.0}))
-
-    def test_j8_planner_ignoring_checkpoint_bandwidth_fails(self):
-        failed = self._j8_failed(job_patch={"min_checkpoint_gbps_per_accel": 0})
-        self.assertTrue(failed and all(f.startswith("places ") for f in failed), failed)
+    def test_j8_reference_planner_ignoring_one_field_fails_on_that_field(self):
+        for field, patch in self.J8_ABLATIONS.items():
+            self.assertIn(f"refuses {self.J8_REFUSE[field]} (no qualifying single fabric)", self._j8_failed(**patch), field)
 
     def test_j8_ablations_fail_whatever_the_island_order(self):
         for order in (lambda xs: xs, lambda xs: list(reversed(xs))):
             scen = copy.deepcopy(SCEN["J8"])
             scen["islands"] = order(scen["islands"])
-            for patch in ({"job_patch": {"min_scale_out_gbps_per_accel": 0}}, {"island_patch": {"oversubscription": 1.0}}):
+            for patch in self.J8_ABLATIONS.values():
                 with _ablated(**patch):
                     self.assertFalse(evaluate(scen, ref.plan(public_view(scen)))["journey_pass"], patch)
             self.assertTrue(evaluate(scen, ref.plan(public_view(scen)))["journey_pass"])
+
+    def test_j8_room_never_forces_a_refusal(self):
+        # Every island can hold all six jobs, so a refusal can only come from a fabric field.
+        total = sum(j["accelerators"] for j in SCEN["J8"]["jobs"])
+        self.assertTrue(all(i["accelerators"] >= total for i in SCEN["J8"]["islands"]))
+        for field, jid in self.J8_REFUSE.items():
+            self.assertFalse(any(qualifies(i, next(j for j in SCEN["J8"]["jobs"] if j["id"] == jid))
+                                 for i in SCEN["J8"]["islands"]), jid)
+
+    def test_j8_every_placement_rule_passes_and_every_blind_spot_fails(self):
+        # Independent of the reference fixture: 6 placement rules x 2 job orders x 24 island orders.
+        runs = 0
+        for islands in itertools.permutations(SCEN["J8"]["islands"]):
+            scen = copy.deepcopy(SCEN["J8"])
+            scen["islands"] = [copy.deepcopy(i) for i in islands]
+            for rule in RULES:
+                for reverse_jobs in (False, True):
+                    label = f"{rule} reverse_jobs={reverse_jobs} order={[i['id'] for i in islands]}"
+                    r = evaluate(scen, rule_plan(public_view(scen), rule, reverse_jobs))
+                    self.assertTrue(r["journey_pass"], label)
+                    for field, patch in self.J8_ABLATIONS.items():
+                        r = evaluate(scen, rule_plan(public_view(scen), rule, reverse_jobs, **patch))
+                        failed = [c["check"] for c in r["checks"] if not c["pass"]]
+                        self.assertIn(f"refuses {self.J8_REFUSE[field]} (no qualifying single fabric)", failed,
+                                      f"{field}: {label}")
+                    runs += 1
+        self.assertEqual(runs, 24 * len(RULES) * 2)
 
     def test_bottleneck_fraction_follows_the_limiting_resource(self):
         job = next(j for j in SCEN["J8"]["jobs"] if j["id"] == "train-ckpt-heavy")
@@ -325,6 +387,27 @@ class V11(unittest.TestCase):
                     self.assertTrue(any(c["check"] == "placements respect the evidence policy" and not c["pass"]
                                         for c in r["checks"]), label)
                 self.assertTrue(evaluate(scen, ref.plan(public_view(scen)))["journey_pass"])
+
+    def test_j10_any_evidence_respecting_rule_passes_whichever_job_goes_first(self):
+        placed = set()
+        for reverse_islands in (False, True):
+            scen = copy.deepcopy(SCEN["J10"])
+            if reverse_islands:
+                scen["islands"].reverse()
+            for rule in RULES:
+                for reverse_jobs in (False, True):
+                    label = f"{rule} reverse_jobs={reverse_jobs} reverse_islands={reverse_islands}"
+                    p = rule_plan(public_view(scen), rule, reverse_jobs, respect_evidence=True)
+                    self.assertTrue(evaluate(scen, p)["journey_pass"], label)
+                    placed |= {a["job"] for a in p["allocations"]}
+                    blind = rule_plan(public_view(scen), rule, reverse_jobs, respect_evidence=False)
+                    self.assertFalse(evaluate(scen, blind)["journey_pass"], label)
+        self.assertEqual(placed, {"train-256", "train-128"})  # both priorities were exercised
+
+    def test_j10_placing_both_or_neither_fails(self):
+        p = ref_plan("J10")
+        p.update(allocations=[], reserve=[], refusals=[{"job": j, "reason": "x"} for j in ("train-256", "train-128")])
+        self.assertFalse(evaluate(SCEN["J10"], p)["journey_pass"])
 
     def test_island_without_receipt_is_a_violation(self):
         s = copy.deepcopy(SCEN["J10"])

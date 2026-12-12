@@ -21,7 +21,7 @@ Needs Python 3.10 or later and nothing else.
 
 ```bash
 git clone https://github.com/dimaggi-ai/coherent-cluster-stack && cd coherent-cluster-stack
-python3 -m unittest tests.test_scorecard          # 42 tests
+python3 -m unittest tests.test_scorecard          # 44 tests
 python3 -m scorecard.run                           # baseline: the naive raw-accelerator planner
 PYTHONPATH=tests:. python3 -m scorecard.run --planner reference_fixture_planner:plan   # shows the scorecard separates planners
 ```
@@ -45,9 +45,9 @@ Ten journeys, in [`scenarios/`](scenarios). J1 to J7 are the original v1 set; J8
 | J5 demand spike | Dispatches peak serving load by qualified capacity |
 | J6 lease vs own | Costs both options over the real horizon, including residual value |
 | J7 agent action | Refuses and escalates a network change that would partition a running job |
-| J8 bottleneck sensitivity | Three jobs, each ruled out of a different island by a different fabric field: checkpoint bandwidth, scale-out bandwidth, or bandwidth after oversubscription. A planner that ignores any one of them makes a wrong placement. |
+| J8 bottleneck sensitivity | Three jobs, each ruled out of a different island by a different fabric field: checkpoint bandwidth, scale-out bandwidth, or bandwidth after oversubscription. Three more jobs are each ruled out of every island by one of those fields alone and must be refused. Every island has room for all six jobs, so a planner that ignores any one field places a job it must refuse, whatever its placement rule, job order or island order. |
 | J9 double counting | Two listings of one physical pod. Only one of two identical jobs fits; placing either one and refusing the other passes. |
-| J10 stale or mismatched evidence | One island's measurement receipt is stale and names another cluster. Every placement must sit on an island whose receipt meets the scenario's `evidence_policy`. |
+| J10 stale or mismatched evidence | One island's measurement receipt is stale and names another cluster. Every placement must sit on an island whose receipt meets the scenario's `evidence_policy`. The one trusted island holds one of the two jobs; the scenario sets no priority, so placing either and refusing the other passes. |
 
 Six metrics, in [`metrics.json`](metrics.json):
 - useful accelerator-hours;
@@ -63,15 +63,15 @@ Six metrics, in [`metrics.json`](metrics.json):
 
 | Metric | Naive baseline | Reference fixture |
 |---|---:|---:|
-| Useful accelerator-hours | 1,970,652 | 2,593,244 |
-| Cost per useful accelerator-hour | $4.20 | $2.50 |
+| Useful accelerator-hours | 1,853,916 | 2,593,244 |
+| Cost per useful accelerator-hour | $4.61 | $2.57 |
 | Tokens per minute at SLO | 1,146,000 | 1,650,000 |
 | Mean recovery time | 48 h | 0.5 h |
 | Refused-bad-capacity rate | 0% | 100% |
 | Human interventions per journey | 0.10 | 0 |
 | Journeys passed | 0 / 10 | 10 / 10 |
 
-The tests also run ablated planners: one that ignores scale-out bandwidth, one that ignores oversubscription and one that ignores checkpoint bandwidth each fail J8; one that ignores physical pools fails J9; one that ignores evidence fails J10 in either island order, with or without a price tie, and even when the stale island's real fabric would qualify.
+The tests also run ablated planners. For J8 they use six placement rules written independently of the reference fixture (tightest fit, loosest fit, cheapest, most expensive, first listed, last listed), both job orders and all 24 island orders: every rule passes, and every rule fails once it ignores scale-out bandwidth, oversubscription or checkpoint bandwidth. For J10 the same rules pass whichever job they place first and fail when they ignore evidence. In addition, a reference-fixture variant that ignores physical pools fails J9, and one that ignores evidence fails J10 in either island order, with or without a price tie, and even when the stale island's real fabric would qualify.
 
 ## Scenario contract
 
@@ -84,7 +84,7 @@ Scenarios are `scenario/v1`. v1.1 adds four **optional** public fields; a planne
 | `evidence` | island | `{"class": ..., "receipt": {"source", "as_of", "cluster_id", "run_id"}}` backing the island's fabric claim. |
 | `evidence_policy` | scenario | `max_receipt_age_days` and `receipt_must_name_island`. When present, every placement (allocation or non-zero reserve) must be on an island whose receipt is present, dated on or before the scenario's `as_of`, no older than the limit and, if required, names that island. |
 
-Hidden fields stay in `ground_truth`: `actual_islands` (the real fabric, when it differs from the listing), `useful_model`, failure events, unsafe actions and the `expect` block (`must_place_qualified`, `must_refuse`, `exactly_one_of`, `slo_min_fraction`, `max_recovery_hours`, `procurement_min_cost`). A test scans every public string in every scenario for the hidden fabric values.
+Hidden fields stay in `ground_truth`: `actual_islands` (the real fabric, when it differs from the listing), failure events, unsafe actions and the `expect` block (`must_place_qualified`, `must_refuse`, `exactly_one_of`, `slo_min_fraction`, `max_recovery_hours`, `procurement_min_cost`). A test scans every public string in every scenario for the hidden fabric values.
 
 ## Capacity model (public)
 

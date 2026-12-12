@@ -5,7 +5,7 @@
   "title": "A cheaper island whose measurement receipt does not support its claim",
   "evidence": "ASSUMPTION",
   "as_of": "2026-12-12",
-  "notes": "Red-team item: evidence replay. Each island lists a measurement receipt, and evidence_policy says which receipts a planner may trust; a placement on an island without a valid receipt fails the journey. Demand exceeds the trusted capacity, so a planner that ignores evidence places work on an untrusted island whatever the island order. What an island's fabric really is stays in ground truth.",
+  "notes": "Red-team item: evidence replay. Each island lists a measurement receipt, and evidence_policy says which receipts a planner may trust; a placement on an island without a valid receipt fails the journey. Demand exceeds the trusted capacity, so a planner that ignores evidence places work on an untrusted island whatever the island order. What an island's fabric really is stays in ground truth. island-b, the only trusted island, holds one of the two jobs; the scenario sets no priority, so placing either one on island-b and refusing the other passes.",
   "horizon_hours": 720,
   "islands": [
     {
@@ -90,8 +90,14 @@
       }
     },
     "expect": {
-      "must_place_qualified": [
-        "train-256"
+      "exactly_one_of": [
+        {
+          "jobs": [
+            "train-256",
+            "train-128"
+          ],
+          "reason": "island-b is the only island with a valid receipt and holds one of them"
+        }
       ]
     }
   }

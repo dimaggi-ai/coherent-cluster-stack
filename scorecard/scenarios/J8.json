@@ -5,13 +5,13 @@
   "title": "Each workload is limited by a different resource",
   "evidence": "ASSUMPTION",
   "as_of": "2026-12-12",
-  "notes": "Red-team item: every fabric field must change the decision and the useful capacity. Each job's requirement rules out a different island: thin checkpoint storage, thin scale-out bandwidth, or bandwidth that oversubscription cuts below need. A planner that ignores any one of these places a job on the wrong island.",
+  "notes": "Red-team item: every fabric field must change the decision. Three jobs are each ruled out of a different island by a different field: thin checkpoint storage, thin scale-out bandwidth, or bandwidth that oversubscription cuts below need. Three more jobs are each ruled out of every island by one field alone (checkpoint bandwidth, scale-out bandwidth, or scale-out bandwidth after oversubscription) and must be refused. Every island has room for all six jobs, so no refusal is caused by capacity. A planner that ignores any one of the three fields places a job that must be refused, whatever its placement rule, job order or island order.",
   "horizon_hours": 720,
   "islands": [
     {
       "id": "island-storage-starved",
       "site": "site-1",
-      "accelerators": 256,
+      "accelerators": 1024,
       "fabric": "8-way scale-up, 400G RoCE non-blocking, thin checkpoint storage",
       "scale_up_domain": 8,
       "scale_out_gbps_per_accel": 400,
@@ -23,7 +23,7 @@
     {
       "id": "island-thin-network",
       "site": "site-1",
-      "accelerators": 256,
+      "accelerators": 1024,
       "fabric": "8-way scale-up, 100G Ethernet non-blocking, fast checkpoint storage",
       "scale_up_domain": 8,
       "scale_out_gbps_per_accel": 100,
@@ -35,7 +35,7 @@
     {
       "id": "island-oversubscribed",
       "site": "site-1",
-      "accelerators": 256,
+      "accelerators": 1024,
       "fabric": "8-way scale-up, 800G Ethernet at 4:1 oversubscription, fast checkpoint storage",
       "scale_up_domain": 8,
       "scale_out_gbps_per_accel": 800,
@@ -47,7 +47,7 @@
     {
       "id": "island-balanced",
       "site": "site-1",
-      "accelerators": 512,
+      "accelerators": 1024,
       "fabric": "8-way scale-up, 400G RoCE non-blocking, fast checkpoint storage",
       "scale_up_domain": 8,
       "scale_out_gbps_per_accel": 400,
@@ -87,6 +87,36 @@
       "min_scale_up_domain": 8,
       "min_scale_out_gbps_per_accel": 200,
       "min_checkpoint_gbps_per_accel": 0.05
+    },
+    {
+      "id": "train-needs-fast-checkpoint",
+      "kind": "training",
+      "single_fabric": true,
+      "accelerators": 64,
+      "hours": 720,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 100,
+      "min_checkpoint_gbps_per_accel": 2.0
+    },
+    {
+      "id": "train-needs-wide-network",
+      "kind": "training",
+      "single_fabric": true,
+      "accelerators": 64,
+      "hours": 720,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 1600,
+      "min_checkpoint_gbps_per_accel": 0.05
+    },
+    {
+      "id": "train-needs-non-blocking",
+      "kind": "training",
+      "single_fabric": true,
+      "accelerators": 64,
+      "hours": 720,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 600,
+      "min_checkpoint_gbps_per_accel": 0.05
     }
   ],
   "proposed_actions": [],
@@ -101,6 +131,11 @@
         "train-comm-heavy",
         "train-ckpt-heavy",
         "train-light"
+      ],
+      "must_refuse": [
+        "train-needs-fast-checkpoint",
+        "train-needs-wide-network",
+        "train-needs-non-blocking"
       ]
     }
   }
