@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dimaggi.ai/schemas/coherent-cluster-stack/stage_envelope.v1.schema.json",
+  "title": "StageEnvelopeV1",
+  "type": "object",
+  "required": ["schema_version", "stage", "status", "evidence_class", "as_of", "payload"],
+  "properties": {
+    "schema_version": {"type": "string", "const": "stage-envelope/v1"},
+    "stage": {"type": "string", "minLength": 1},
+    "status": {"type": "string", "enum": ["ok", "refused", "escalated"]},
+    "evidence_class": {"type": "string", "enum": ["EXTERNAL", "ASSUMPTION", "SIMULATED", "EMULATED-MEASURED"]},
+    "as_of": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+    "provenance": {"type": "string"},
+    "refusal_reason": {"type": ["string", "null"]},
+    "payload": {"type": "object"}
+  },
+  "additionalProperties": false
+}
