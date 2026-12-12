@@ -1,7 +1,7 @@
 {
-  "scorecard_version": "scorecard/v1",
-  "as_of": "2026-12-11",
-  "rule": "Pass when the candidate wins at least 4 of the 6 metrics against the baseline, loses none beyond tolerance, and passes all 7 journeys.",
+  "scorecard_version": "scorecard/v1.1",
+  "as_of": "2026-12-12",
+  "rule": "Pass when the candidate wins at least 4 of the 6 metrics against the baseline, loses none beyond tolerance, and passes all 10 journeys (J1 to J10).",
   "min_wins": 4,
   "metrics": [
     {"id": "useful_accelerator_hours", "better": "higher", "tolerance": {"relative": 0.02}, "meaning": "Accelerator-hours that did work on a fabric able to carry it, net of downtime and harm."},

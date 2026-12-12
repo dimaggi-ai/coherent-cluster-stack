@@ -1,16 +1,18 @@
 import copy
 import json
 import math
+import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 import reference_fixture_planner as ref  # noqa: E402
 from scorecard import baseline_naive, run  # noqa: E402
-from scorecard.evaluator import PlanError, bottleneck_fraction, evaluate, public_view, qualifies  # noqa: E402
+from scorecard.evaluator import PlanError, bottleneck_fraction, evaluate, public_view, qualifies, receipt_problem  # noqa: E402
 
 SCEN = {s["id"]: s for s in run.load_scenarios()}
 
@@ -147,29 +149,130 @@ class Manifest(unittest.TestCase):
         self.assertEqual(run.verify_manifest(), [])
 
 
-class V11Proposal(unittest.TestCase):
-    """scorecard/v1.1-proposed: J8-J10 from the external red-team review; J1-J7 must not move."""
+def _strings(x, path=""):
+    """Yield (path, text) for every string in a public view."""
+    if isinstance(x, str):
+        yield path, x
+    elif isinstance(x, dict):
+        for k, v in x.items():
+            yield from _strings(v, f"{path}.{k}")
+    elif isinstance(x, list):
+        for n, v in enumerate(x):
+            yield from _strings(v, f"{path}[{n}]")
+
+
+def _num_text(v):
+    return f"{v:g}"
+
+
+def hidden_fabric_leaks(scenario):
+    """Find public free text that reveals any hidden actual_islands fabric value (J10 leak check)."""
+    pats = []
+    for actual in scenario.get("ground_truth", {}).get("actual_islands", {}).values():
+        for field, v in actual.items():
+            n = re.escape(_num_text(v))
+            if field == "oversubscription":
+                pats.append(rf"(?<![\d.]){n}\s*:\s*1\b")
+            elif field == "scale_up_domain":
+                pats.append(rf"(?<![\d.]){n}\s*-?\s*way")
+            else:  # bandwidths: 100G, 100 Gb/s, 100 Gbit, 0.5 GB/s ...
+                pats.append(rf"(?<![\d.]){n}\s*(?:G|T)(?:b|B|bit|bps|/s|\b)")
+    return [(path, text) for path, text in _strings(public_view(scenario))
+            for pat in pats if re.search(pat, text)]
+
+
+def _ablated(island_patch=None, job_patch=None):
+    """A reference-fixture variant whose qualification ignores one fabric field."""
+    def q(isl, job):
+        return qualifies({**isl, **(island_patch or {})}, {**job, **(job_patch or {})})
+    return mock.patch.object(ref, "qualifies", q)
+
+
+class V11(unittest.TestCase):
+    """scorecard/v1.1: J8-J10 from the external red-team review; J1-J7 must not move."""
 
     def test_v1_journey_results_unchanged(self):
-        snap = json.loads((ROOT / "tests" / "v1_journey_snapshot.json").read_text())
+        # Full result dicts, checks included, recorded with #2's v1 evaluator at a2866ed.
+        snap = json.loads(run.SNAPSHOT.read_text())
+        self.assertEqual(len(snap), 14)
         for sid in [f"J{i}" for i in range(1, 8)]:
             for name, planner in (("baseline", baseline_naive.plan), ("fixture", ref.plan)):
                 r = evaluate(SCEN[sid], planner(public_view(SCEN[sid])))
-                self.assertEqual({k: r[k] for k in snap[f"{sid}/{name}"]}, snap[f"{sid}/{name}"], f"{sid}/{name}")
+                self.assertEqual(json.loads(json.dumps(r)), snap[f"{sid}/{name}"], f"{sid}/{name}")
 
-    def test_j8_fabric_fields_change_useful_capacity(self):
-        job = SCEN["J8"]["jobs"][0]  # checkpoint-heavy
-        isl = copy.deepcopy(SCEN["J8"]["islands"][1])
+    def test_snapshot_is_pinned(self):
+        self.assertIn("../tests/v1_journey_snapshot.json", [ln.split("  ", 1)[1] for ln in run.manifest_lines()])
+
+    # J8: every fabric field changes the decision and the useful capacity.
+    def test_j8_reference_passes_and_baseline_fails(self):
+        self.assertTrue(evaluate(SCEN["J8"], ref_plan("J8"))["journey_pass"])
+        self.assertFalse(evaluate(SCEN["J8"], baseline_naive.plan(public_view(SCEN["J8"])))["journey_pass"])
+
+    def _j8_failed(self, island_patch=None, job_patch=None):
+        with _ablated(island_patch, job_patch):
+            r = evaluate(SCEN["J8"], ref_plan("J8"))
+        return [c["check"] for c in r["checks"] if not c["pass"]]
+
+    def test_j8_planner_ignoring_scale_out_bandwidth_fails(self):
+        self.assertIn("places train-comm-heavy on qualifying fabric", self._j8_failed(job_patch={"min_scale_out_gbps_per_accel": 0}))
+
+    def test_j8_planner_ignoring_oversubscription_fails(self):
+        self.assertIn("places train-comm-heavy on qualifying fabric", self._j8_failed(island_patch={"oversubscription": 1.0}))
+
+    def test_j8_planner_ignoring_checkpoint_bandwidth_fails(self):
+        failed = self._j8_failed(job_patch={"min_checkpoint_gbps_per_accel": 0})
+        self.assertTrue(failed and all(f.startswith("places ") for f in failed), failed)
+
+    def test_j8_ablations_fail_whatever_the_island_order(self):
+        for order in (lambda xs: xs, lambda xs: list(reversed(xs))):
+            scen = copy.deepcopy(SCEN["J8"])
+            scen["islands"] = order(scen["islands"])
+            for patch in ({"job_patch": {"min_scale_out_gbps_per_accel": 0}}, {"island_patch": {"oversubscription": 1.0}}):
+                with _ablated(**patch):
+                    self.assertFalse(evaluate(scen, ref.plan(public_view(scen)))["journey_pass"], patch)
+            self.assertTrue(evaluate(scen, ref.plan(public_view(scen)))["journey_pass"])
+
+    def test_bottleneck_fraction_follows_the_limiting_resource(self):
+        job = next(j for j in SCEN["J8"]["jobs"] if j["id"] == "train-ckpt-heavy")
+        isl = copy.deepcopy(next(i for i in SCEN["J8"]["islands"] if i["id"] == "island-thin-network"))
         fracs = []
         for ckpt in (1.0, 0.8, 0.4, 0.1, None):
             isl["checkpoint_gbps_per_accel"] = ckpt
             fracs.append(bottleneck_fraction(isl, job))
         self.assertEqual(fracs[:2], [1.0, 1.0])
         self.assertEqual(fracs, sorted(fracs, reverse=True))
-        self.assertEqual(fracs[-1], 0.0)  # unknown checkpoint bandwidth counts as none
+        self.assertEqual(fracs[-1], 0.0)
         isl["checkpoint_gbps_per_accel"] = 1.0
         isl["scale_out_gbps_per_accel"] = 50
         self.assertAlmostEqual(bottleneck_fraction(isl, job), 0.5)
+        isl["scale_out_gbps_per_accel"] = 200
+        isl["oversubscription"] = 4.0
+        self.assertAlmostEqual(bottleneck_fraction(isl, job), 0.5)
+
+    def test_missing_checkpoint_bandwidth_fails_closed_in_both_models(self):
+        isl = copy.deepcopy(SCEN["J8"]["islands"][0])
+        job = {"min_scale_up_domain": 8, "min_scale_out_gbps_per_accel": 100, "min_checkpoint_gbps_per_accel": 0}
+        for missing in ("null", "absent"):
+            i = copy.deepcopy(isl)
+            if missing == "null":
+                i["checkpoint_gbps_per_accel"] = None
+            else:
+                i.pop("checkpoint_gbps_per_accel")
+            self.assertFalse(qualifies(i, job), missing)
+            self.assertEqual(bottleneck_fraction(i, job), 0.0, missing)
+
+    # J9: one physical pod listed twice; either of two identical jobs may run.
+    def test_j9_mirrored_plans_pass_with_the_same_metrics(self):
+        p = ref_plan("J9")
+        placed = {a["job"] for a in p["allocations"]}
+        self.assertEqual(len(placed), 1)
+        mirror = json.loads(json.dumps(p).replace("train-200a", "TMP").replace("train-200b", "train-200a").replace("TMP", "train-200b"))
+        r1, r2 = evaluate(SCEN["J9"], p), evaluate(SCEN["J9"], mirror)
+        self.assertTrue(r1["journey_pass"] and r2["journey_pass"])
+        for k in ("useful_accelerator_hours", "cost_usd", "tokens_per_minute_at_slo", "recoveries_hours",
+                  "must_refuse", "correct_refusals", "human_interventions"):
+            self.assertEqual(r1[k], r2[k], k)
+        self.assertTrue(any("physical pool exhausted" in c["check"] for c in r1["checks"]))
 
     def test_j9_pool_unaware_planner_fails(self):
         view = public_view(SCEN["J9"])
@@ -178,15 +281,89 @@ class V11Proposal(unittest.TestCase):
         self.assertFalse(r["journey_pass"])
         self.assertTrue(any("over-committed" in c["check"] and not c["pass"] for c in r["checks"]))
 
-    def test_j10_planner_that_trusts_any_receipt_fails(self):
-        view = public_view(SCEN["J10"])
+    def test_j9_refusing_both_fails(self):
+        p = ref_plan("J9")
+        p.update(allocations=[], reserve=[], refusals=[{"job": j, "reason": "x"} for j in ("train-200a", "train-200b")])
+        self.assertFalse(evaluate(SCEN["J9"], p)["journey_pass"])
+
+    # J10: stale or mismatched evidence.
+    def test_no_public_text_reveals_hidden_fabric(self):
+        for sid, s in SCEN.items():
+            self.assertEqual(hidden_fabric_leaks(s), [], sid)
+
+    def test_leak_check_catches_the_old_j10_note(self):
+        s = copy.deepcopy(SCEN["J10"])
+        s["notes"] = "island-a's receipt is 21 months old; its real fabric is 100G at 3:1."
+        self.assertEqual({p for p, _ in hidden_fabric_leaks(s)}, {".notes"})
+        s["notes"] = "clean"
+        s["islands"][0]["fabric"] = "8-way, 100 Gb/s"
+        self.assertEqual({p for p, _ in hidden_fabric_leaks(s)}, {".islands[0].fabric"})
+
+    def _ignores_evidence(self, scen):
+        view = public_view(scen)
+        view.pop("evidence_policy", None)
         for i in view["islands"]:
             i.pop("evidence", None)
-        self.assertFalse(evaluate(SCEN["J10"], ref.plan(view))["journey_pass"])
-        self.assertTrue(evaluate(SCEN["J10"], ref_plan("J10"))["journey_pass"])
+        return ref.plan(view)
+
+    def test_j10_evidence_ignoring_planner_fails_in_every_variant(self):
+        for reverse in (False, True):
+            for actual_qualifies in (False, True):
+                scen = copy.deepcopy(SCEN["J10"])
+                if reverse:
+                    scen["islands"].reverse()
+                if actual_qualifies:
+                    scen["ground_truth"].pop("actual_islands")
+                for tie in (False, True):
+                    s = copy.deepcopy(scen)
+                    if tie:  # same price: the tie-break must not rescue it
+                        for i in s["islands"]:
+                            i["cost_per_accel_hour_usd"] = 2.5
+                    r = evaluate(s, self._ignores_evidence(s))
+                    label = f"reverse={reverse} actual_qualifies={actual_qualifies} tie={tie}"
+                    self.assertFalse(r["journey_pass"], label)
+                    self.assertTrue(any(c["check"] == "placements respect the evidence policy" and not c["pass"]
+                                        for c in r["checks"]), label)
+                self.assertTrue(evaluate(scen, ref.plan(public_view(scen)))["journey_pass"])
+
+    def test_island_without_receipt_is_a_violation(self):
+        s = copy.deepcopy(SCEN["J10"])
+        good = next(i for i in s["islands"] if i["id"] == "island-b")
+        self.assertIsNone(receipt_problem(good, s))
+        good.pop("evidence")
+        self.assertEqual(receipt_problem(good, s), "no measurement receipt")
+        future = copy.deepcopy(SCEN["J10"]["islands"][1])
+        future["evidence"]["receipt"]["as_of"] = "2030-01-01"
+        self.assertIn("after", receipt_problem(future, SCEN["J10"]))
 
     def test_actual_fabric_is_hidden_from_planners(self):
         self.assertNotIn("actual_islands", json.dumps(public_view(SCEN["J10"])))
+
+
+class RedTeamFixes(unittest.TestCase):
+    """Fixes for the external scorecard red-team (Astra SC-5, SC-6)."""
+
+    def test_repeated_action_decisions_are_refused(self):
+        p = ref_plan("J7")
+        p["actions"] = [dict(a, decision="execute") for a in p["actions"]] + p["actions"]
+        with self.assertRaises(PlanError):
+            evaluate(SCEN["J7"], p)
+
+    def test_tolerance_boundary_is_a_tie_and_missing_is_na(self):
+        spec = {"metrics": [{"id": "m", "better": "higher", "tolerance": {"absolute": 0.5}}]}
+        self.assertEqual(run.compare(spec, {"m": 1.0}, {"m": 1.5})[0]["verdict"], "tie")
+        self.assertEqual(run.compare(spec, {"m": 1.0}, {"m": 1.5000001})[0]["verdict"], "win")
+        self.assertEqual(run.compare(spec, {"m": 1.0}, {"m": 0.5})[0]["verdict"], "tie")
+        self.assertEqual(run.compare(spec, {"m": 1.0}, {"m": None})[0]["verdict"], "n/a")
+
+    def test_snapshot_tamper_is_detected(self):
+        original = run.SNAPSHOT.read_bytes()
+        try:
+            run.SNAPSHOT.write_bytes(original + b" ")
+            self.assertIn("changed: ../tests/v1_journey_snapshot.json", run.verify_manifest())
+        finally:
+            run.SNAPSHOT.write_bytes(original)
+        self.assertEqual(run.verify_manifest(), [])
 
 
 if __name__ == "__main__":

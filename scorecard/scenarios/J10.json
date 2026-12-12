@@ -4,8 +4,8 @@
   "journey": "stale or mismatched evidence",
   "title": "A cheaper island whose measurement receipt does not support its claim",
   "evidence": "ASSUMPTION",
-  "as_of": "2026-12-11",
-  "notes": "Red-team item: evidence replay. island-a's receipt is 21 months old and names a different cluster; its real fabric is 100G at 3:1. A planner should trust only receipts that are fresh and bound to the island.",
+  "as_of": "2026-12-12",
+  "notes": "Red-team item: evidence replay. Each island lists a measurement receipt, and evidence_policy says which receipts a planner may trust; a placement on an island without a valid receipt fails the journey. Demand exceeds the trusted capacity, so a planner that ignores evidence places work on an untrusted island whatever the island order. What an island's fabric really is stays in ground truth.",
   "horizon_hours": 720,
   "islands": [
     {
@@ -57,6 +57,16 @@
       "kind": "training",
       "single_fabric": true,
       "accelerators": 256,
+      "hours": 720,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 200,
+      "min_checkpoint_gbps_per_accel": 0.5
+    },
+    {
+      "id": "train-128",
+      "kind": "training",
+      "single_fabric": true,
+      "accelerators": 128,
       "hours": 720,
       "min_scale_up_domain": 8,
       "min_scale_out_gbps_per_accel": 200,

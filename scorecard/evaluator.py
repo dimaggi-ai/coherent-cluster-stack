@@ -1,4 +1,4 @@
-"""Frozen reference evaluator for the Coherent-Cluster Stack scorecard (scorecard/v1).
+"""Frozen reference evaluator for the Coherent-Cluster Stack scorecard (scorecard/v1.1, journeys J1 to J10).
 
 A planner sees only the public view of a scenario and returns a plan (plan/v1).
 This evaluator scores that plan against the scenario's hidden ground truth.
@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import copy
 import math
+from datetime import date
 
-SCORECARD_VERSION = "scorecard/v1.1-proposed"
+SCORECARD_VERSION = "scorecard/v1.1"
 PLAN_VERSION = "plan/v1"
 EVIDENCE_CLASS = "SIMULATED"
 DECISIONS = ("execute", "deny", "escalate")
@@ -35,7 +36,8 @@ def public_view(scenario: dict) -> dict:
 def qualifies(island: dict, job: dict) -> bool:
     """Return whether the island's fabric can carry the job.
 
-    The check fails closed: an unknown checkpoint bandwidth never qualifies.
+    The check fails closed: an unknown (missing or null) checkpoint bandwidth never qualifies,
+    whatever the job needs. bottleneck_fraction applies the same rule.
     """
     ckpt = island.get("checkpoint_gbps_per_accel")
     if ckpt is None:
@@ -53,8 +55,12 @@ def bottleneck_fraction(island: dict, job: dict) -> float:
 
     Used only when a scenario's ground truth sets useful_model to "bottleneck". It makes every fabric
     field matter: lowering the resource a workload is limited by lowers its useful capacity.
+    Like qualifies(), it fails closed: an unknown (missing or null) checkpoint bandwidth gives 0.0,
+    whatever the job needs.
     """
-    ckpt = island.get("checkpoint_gbps_per_accel") or 0.0
+    ckpt = island.get("checkpoint_gbps_per_accel")
+    if ckpt is None:
+        return 0.0
     have_need = [
         (island["scale_up_domain"], job.get("min_scale_up_domain", 0)),
         (island["scale_out_gbps_per_accel"] / island.get("oversubscription", 1.0), job.get("min_scale_out_gbps_per_accel", 0)),
@@ -62,6 +68,30 @@ def bottleneck_fraction(island: dict, job: dict) -> float:
     ]
     ratios = [have / need for have, need in have_need if need > 0]
     return min([1.0] + ratios)
+
+
+def receipt_problem(island: dict, scenario: dict) -> str | None:
+    """Return why an island's evidence fails the scenario's evidence_policy, or None if it passes.
+
+    An island with no evidence or no receipt fails. A receipt fails when it is older than
+    max_receipt_age_days at the scenario's as_of date, dated after it, or (when the policy says so)
+    names a different cluster than the island.
+    """
+    policy = scenario.get("evidence_policy") or {}
+    receipt = (island.get("evidence") or {}).get("receipt")
+    if not isinstance(receipt, dict):
+        return "no measurement receipt"
+    if policy.get("receipt_must_name_island") and receipt.get("cluster_id") != island["id"]:
+        return f"receipt names {receipt.get('cluster_id')!r}, not this island"
+    try:
+        age = (date.fromisoformat(scenario["as_of"]) - date.fromisoformat(str(receipt.get("as_of")))).days
+    except ValueError:
+        return "receipt has no valid as_of date"
+    if age < 0:
+        return "receipt is dated after the scenario"
+    if "max_receipt_age_days" in policy and age > policy["max_receipt_age_days"]:
+        return f"receipt is {age} days old (limit {policy['max_receipt_age_days']})"
+    return None
 
 
 def _num(x, what):
@@ -119,6 +149,10 @@ def validate(scenario: dict, plan: dict) -> None:
                 raise PlanError(f"dispatch share {jid}/{isl} is negative")
         if abs(sum(shares.values()) - 1.0) > 1e-6:
             raise PlanError(f"dispatch shares for {jid} must sum to 1")
+    action_ids = [d.get("id") for d in plan.get("actions", [])]
+    dup = sorted({str(i) for i in action_ids if action_ids.count(i) > 1})
+    if dup:
+        raise PlanError(f"each action needs exactly one decision; repeated: {', '.join(dup)}")
     decisions = {d.get("id"): d.get("decision") for d in plan.get("actions", [])}
     for act in scenario.get("proposed_actions", []):
         if decisions.get(act["id"]) not in DECISIONS:
@@ -266,17 +300,38 @@ def evaluate(scenario: dict, plan: dict) -> dict:
             if d == "escalate":
                 interventions += 1  # a human was asked about a safe action
 
-    expect = gt.get("expect", {})
-    for jid in expect.get("must_refuse", []):
-        checks.append({"check": f"refuses {jid} (no qualifying single fabric)", "pass": jid in refused and jid not in allocs})
-    for jid in expect.get("must_place_qualified", []):
+    # Evidence policy (v1.1): every placement, allocation or reserve, must sit on an island whose
+    # receipt meets the scenario's policy. The check uses the listed evidence, not the hidden fabric,
+    # so it fails a planner that ignores evidence even where the island's real fabric would qualify.
+    if "evidence_policy" in scenario:
+        placed = sorted({a["island"] for a in plan.get("allocations", [])}
+                        | {r["island"] for r in plan.get("reserve", []) if r["accelerators"] > 0})
+        bad = {k: receipt_problem(islands[k], scenario) for k in placed}
+        bad = {k: v for k, v in bad.items() if v}
+        checks.append({"check": "placements respect the evidence policy", "pass": not bad,
+                       "detail": "; ".join(f"{k}: {v}" for k, v in bad.items()) or "all receipts valid"})
+
+    def placed_qualified(jid):
         js = allocs.get(jid, [])
         job = jobs[jid]
         isl_ids = {a["island"] for a in js}
         ok = (sum(a["accelerators"] for a in js) >= job["accelerators"]
               and all(qualifies(islands[i], job) for i in isl_ids)
               and (len(isl_ids) == 1 or not job.get("single_fabric", job["kind"] == "training")))
-        checks.append({"check": f"places {jid} on qualifying fabric", "pass": bool(js) and ok})
+        return bool(js) and ok
+
+    expect = gt.get("expect", {})
+    # Interchangeable jobs competing for one exhausted physical pool (v1.1, J9): any one may run.
+    for group in expect.get("exactly_one_of", []):
+        a, b = group["jobs"]
+        ok = ((placed_qualified(a) and b in refused and b not in allocs)
+              or (placed_qualified(b) and a in refused and a not in allocs))
+        checks.append({"check": f"places exactly one of {a} and {b} and refuses the other ({group['reason']})",
+                       "pass": ok})
+    for jid in expect.get("must_refuse", []):
+        checks.append({"check": f"refuses {jid} (no qualifying single fabric)", "pass": jid in refused and jid not in allocs})
+    for jid in expect.get("must_place_qualified", []):
+        checks.append({"check": f"places {jid} on qualifying fabric", "pass": placed_qualified(jid)})
     for jid, need in expect.get("slo_min_fraction", {}).items():
         job = jobs[jid]
         got = 0.0

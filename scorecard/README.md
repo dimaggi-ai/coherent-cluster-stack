@@ -21,7 +21,7 @@ Needs Python 3.10 or later and nothing else.
 
 ```bash
 git clone https://github.com/dimaggi-ai/coherent-cluster-stack && cd coherent-cluster-stack
-python3 -m unittest tests.test_scorecard          # 27 tests
+python3 -m unittest tests.test_scorecard          # 42 tests
 python3 -m scorecard.run                           # baseline: the naive raw-accelerator planner
 PYTHONPATH=tests:. python3 -m scorecard.run --planner reference_fixture_planner:plan   # shows the scorecard separates planners
 ```
@@ -29,12 +29,12 @@ PYTHONPATH=tests:. python3 -m scorecard.run --planner reference_fixture_planner:
 To score your own planner, write a function that takes a scenario's public view and returns a `plan/v1` dict:
 
 ```bash
-python3 -m scorecard.run --planner my_pkg.planner:plan    # or --plans dir/ containing J1.json … J7.json
+python3 -m scorecard.run --planner my_pkg.planner:plan    # or --plans dir/ containing J1.json … J10.json
 ```
 
-## The scorecard
+## The scorecard (scorecard/v1.1)
 
-Seven journeys, in [`scenarios/`](scenarios):
+Ten journeys, in [`scenarios/`](scenarios). J1 to J7 are the original v1 set; J8 to J10 come from an external red-team review and were adopted by the technical acceptor's decision on the tracker.
 
 | Journey | What it tests |
 |---|---|
@@ -45,50 +45,66 @@ Seven journeys, in [`scenarios/`](scenarios):
 | J5 demand spike | Dispatches peak serving load by qualified capacity |
 | J6 lease vs own | Costs both options over the real horizon, including residual value |
 | J7 agent action | Refuses and escalates a network change that would partition a running job |
+| J8 bottleneck sensitivity | Three jobs, each ruled out of a different island by a different fabric field: checkpoint bandwidth, scale-out bandwidth, or bandwidth after oversubscription. A planner that ignores any one of them makes a wrong placement. |
+| J9 double counting | Two listings of one physical pod. Only one of two identical jobs fits; placing either one and refusing the other passes. |
+| J10 stale or mismatched evidence | One island's measurement receipt is stale and names another cluster. Every placement must sit on an island whose receipt meets the scenario's `evidence_policy`. |
 
 Six metrics, in [`metrics.json`](metrics.json):
 - useful accelerator-hours;
 - cost per useful accelerator-hour;
 - tokens per minute at SLO;
 - recovery time;
-- refused-bad-capacity rate;
+- refused-bad-capacity rate (jobs with no qualifying single fabric; J9's pool-exhaustion refusal is not counted here);
 - human interventions per journey.
 
-**Pass rule:** the candidate must pass all 7 journeys and beat the naive baseline on at least 4 of the 6 metrics, losing none beyond tolerance.
+**Pass rule:** the candidate must pass all 10 journeys and beat the naive baseline on at least 4 of the 6 metrics, losing none beyond tolerance. A difference exactly equal to the tolerance is a tie, and a metric either side cannot compute is n/a.
 
-**Current results (SIMULATED):**
+**Current results (SIMULATED, scorecard/v1.1):**
 
 | Metric | Naive baseline | Reference fixture |
 |---|---:|---:|
-| Useful accelerator-hours | 1,334,748 | 1,711,964 |
-| Cost per useful accelerator-hour | $4.35 | $2.59 |
+| Useful accelerator-hours | 1,970,652 | 2,593,244 |
+| Cost per useful accelerator-hour | $4.20 | $2.50 |
 | Tokens per minute at SLO | 1,146,000 | 1,650,000 |
 | Mean recovery time | 48 h | 0.5 h |
 | Refused-bad-capacity rate | 0% | 100% |
-| Human interventions per journey | 0.14 | 0 |
-| Journeys passed | 0 / 7 | 7 / 7 |
+| Human interventions per journey | 0.10 | 0 |
+| Journeys passed | 0 / 10 | 10 / 10 |
 
-### v1.1 (proposed, needs the technical acceptor's decision)
+The tests also run ablated planners: one that ignores scale-out bandwidth, one that ignores oversubscription and one that ignores checkpoint bandwidth each fail J8; one that ignores physical pools fails J9; one that ignores evidence fails J10 in either island order, with or without a price tie, and even when the stale island's real fabric would qualify.
 
-v1.1 adds three journeys from an external red-team review. J1–J7 give identical results under both versions; a snapshot test enforces this.
+## Scenario contract
 
-| Journey | What it tests |
-|---|---|
-| J8 bottleneck sensitivity | Fabric fields must change useful capacity. Under the bottleneck model, the useful fraction is the tightest have/need ratio across scale-up domain, scale-out bandwidth per accelerator and checkpoint bandwidth. |
-| J9 double counting | Two listings of the same physical pod do not add up to twice the capacity. Booking a pool twice scales the work on it down. |
-| J10 stale or mismatched evidence | A cheaper island's measurement receipt is 21 months old and names another cluster. Its real fabric, hidden from planners, is 100G at 3:1. |
+Scenarios are `scenario/v1`. v1.1 adds four **optional** public fields; a planner that does not read them still gets a valid plan/v1 contract, but it will fail the journeys that use them:
 
-**Results with v1.1 (SIMULATED):**
-- The naive baseline passes 0 of 10 journeys. The reference fixture passes 10 of 10 and wins 6 of 6 metrics.
-- A fixture that ignores physical pools fails J9, and one that trusts any receipt fails J10.
+| Field | Where | Meaning |
+|---|---|---|
+| `physical_pools` | scenario | Map of physical pool id to its accelerator count. |
+| `physical_pool` | island | The pool this listing draws from. Listings that share a pool share its accelerators. |
+| `evidence` | island | `{"class": ..., "receipt": {"source", "as_of", "cluster_id", "run_id"}}` backing the island's fabric claim. |
+| `evidence_policy` | scenario | `max_receipt_age_days` and `receipt_must_name_island`. When present, every placement (allocation or non-zero reserve) must be on an island whose receipt is present, dated on or before the scenario's `as_of`, no older than the limit and, if required, names that island. |
+
+Hidden fields stay in `ground_truth`: `actual_islands` (the real fabric, when it differs from the listing), `useful_model`, failure events, unsafe actions and the `expect` block (`must_place_qualified`, `must_refuse`, `exactly_one_of`, `slo_min_fraction`, `max_recovery_hours`, `procurement_min_cost`). A test scans every public string in every scenario for the hidden fabric values.
+
+## Capacity model (public)
+
+The evaluator's capacity model is part of the contract, so planners can be built against it:
+- **Qualification.** An island qualifies for a job when its scale-up domain ≥ the job's `min_scale_up_domain`, its scale-out bandwidth per accelerator divided by oversubscription ≥ `min_scale_out_gbps_per_accel`, and its checkpoint bandwidth per accelerator ≥ `min_checkpoint_gbps_per_accel`.
+- **Useful fraction.** By default a job on qualifying fabric is fully useful and one on unqualified fabric gets the scenario's hidden `unqualified_useful_fraction`. Under `useful_model: "bottleneck"` (J8), the useful fraction is the smallest have/need ratio over the three requirements, capped at 1.
+- **Missing checkpoint bandwidth.** An island with a missing or null checkpoint bandwidth never qualifies, and its bottleneck fraction is 0, whatever the job needs.
+- **Cross-fabric training.** A single-fabric training job split across islands gets the hidden `cross_fabric_useful_fraction`.
+- **Physical pools.** When listings that share a pool are booked beyond its size, the work on them is scaled by size / booked.
+- **Downtime.** A failure on an island with enough reserve costs `hot_swap_minutes`; otherwise it costs the event's repair time and one human intervention.
+- **Cost.** Leased and listed islands are charged per used accelerator-hour (reserve over the whole horizon); owned islands pay capex net of residual value plus opex over the horizon.
 
 ### How it resists gaming
 
-- **Planners see only the public view of each scenario.** The useful fractions on unqualified fabric, the failure times and which actions are unsafe stay in `ground_truth`, which only the evaluator reads.
+- **Planners see only the public view of each scenario.** The useful fractions on unqualified fabric, the real fabric behind stale evidence, the failure times and which actions are unsafe stay in `ground_truth`, which only the evaluator reads.
 - **The evaluator computes every metric itself.** Plans contain decisions, never numbers.
-- **Plans that break the contract are refused, not scored.** That covers over-committed islands, missing action decisions, dispatch shares that don't sum to 1, NaN or boolean counts, and a job both refused and allocated.
+- **Plans that break the contract are refused, not scored.** That covers over-committed islands, missing or repeated action decisions, dispatch shares that don't sum to 1, NaN or boolean counts, and a job both refused and allocated.
 - **Edge strategies are tested:** refusing everything loses; escalating everything costs interventions; silently denying an unsafe action fails J7.
-- **The scorecard is frozen.** [`MANIFEST.sha256`](MANIFEST.sha256) pins the scenarios, metrics, evaluator, baseline and runner, and the runner refuses to score if any of them changed. Changes need the technical acceptor's decision.
+- **The scorecard is frozen.** [`MANIFEST.sha256`](MANIFEST.sha256) pins the scenarios, metrics, evaluator, baseline, runner, package header and the J1 to J7 regression snapshot (`../tests/v1_journey_snapshot.json`), and the runner refuses to score if any of them changed. Changes need the technical acceptor's decision.
+- **Acceptance runs use a separately pinned evaluator revision.** The manifest check only shows a checkout is self-consistent. For acceptance, run a candidate against a fresh clone of the accepted scorecard commit, not against the candidate's own copy.
 
 ## Evidence labels
 
@@ -98,8 +114,11 @@ v1.1 adds three journeys from an external red-team review. J1–J7 give identica
 
 ## Limits
 
-- Seven small scenarios cannot cover real fleets. They check that the decision logic is right; calibrated magnitudes come later.
-- Failures are modelled as one event type, and serving as peak demand against capacity, with no queueing.
+- Ten small scenarios cannot cover real fleets. They check that the decision logic is right; calibrated magnitudes come later.
+- **A pass shows agreement on the published scenarios, not generalisation.** A planner that memorises answers per scenario id passes; held-out variants with fresh ids and changed bottlenecks are proposed for a later version.
+- **Not blind.** The distributed scenario files contain the ground truth; only the planner interface hides it. A blind evaluation would keep the answer key on the evaluator side.
+- **Modelling simplifications.** Serving credits useful hours for allocated accelerators whether or not demand uses them; the default useful-fraction model is a threshold; the bottleneck model ignores communication overlap and the critical path; leases are pay-as-used with no minimum term; reserve compatibility is assumed. Failures are one event type, and serving is peak demand against capacity, with no queueing.
+- Only the J1 to J7 snapshot is pinned among the files in `tests/`. The other test files and the reference fixture are not pinned and can change without the manifest noticing.
 
 ## Related repositories
 

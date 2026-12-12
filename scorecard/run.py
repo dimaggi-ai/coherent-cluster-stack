@@ -1,8 +1,8 @@
-"""Run the frozen scorecard.
+"""Run the frozen scorecard (scorecard/v1.1, journeys J1 to J10).
 
     python3 -m scorecard.run                                   # baseline only
     python3 -m scorecard.run --planner my_pkg.planner:plan     # a Python planner
-    python3 -m scorecard.run --plans out/plans/                # plan JSON files named J1.json .. J7.json
+    python3 -m scorecard.run --plans out/plans/                # plan JSON files named J1.json .. J10.json
     python3 -m scorecard.run --print-manifest                  # hashes for the scorecard owner
 
 Exit codes: 0 when the candidate passes (or in baseline-only mode); 1 when the candidate does not
@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import importlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -23,15 +24,22 @@ from .evaluator import EVIDENCE_CLASS, SCORECARD_VERSION, PlanError, aggregate, 
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "MANIFEST.sha256"
+# The J1-J7 regression snapshot lives with the tests but is pinned here, so it cannot drift silently.
+SNAPSHOT = HERE.parent / "tests" / "v1_journey_snapshot.json"
 
 
 def frozen_files() -> list[Path]:
     return sorted([HERE / "metrics.json", HERE / "evaluator.py", HERE / "baseline_naive.py", HERE / "run.py",
-                   *(HERE / "scenarios").glob("*.json")])
+                   HERE / "__init__.py", SNAPSHOT, *(HERE / "scenarios").glob("*.json")])
+
+
+def _manifest_name(p: Path) -> str:
+    """Path relative to scorecard/; the snapshot outside it is named ../tests/<file>."""
+    return Path(os.path.relpath(p, HERE)).as_posix()
 
 
 def manifest_lines() -> list[str]:
-    return [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(HERE).as_posix()}" for p in frozen_files()]
+    return [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {_manifest_name(p)}" for p in frozen_files() if p.exists()]
 
 
 def verify_manifest() -> list[str]:

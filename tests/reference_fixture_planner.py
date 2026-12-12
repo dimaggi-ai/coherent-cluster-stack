@@ -8,9 +8,7 @@ pass the frozen scorecard.
 
 from __future__ import annotations
 
-from datetime import date
-
-from scorecard.evaluator import PLAN_VERSION, qualifies
+from scorecard.evaluator import PLAN_VERSION, qualifies, receipt_problem
 
 
 def _own_cost(isl, horizon):
@@ -20,19 +18,10 @@ def _own_cost(isl, horizon):
 
 
 def _evidence_ok(isl, scenario):
-    """Trust a measured claim only if its receipt is fresh and names this island (v1.1, J10)."""
-    ev = isl.get("evidence")
-    if not ev:
+    """Trust an island only if its receipt meets the scenario's evidence policy (v1.1, J10)."""
+    if "evidence_policy" not in scenario:
         return True
-    policy = scenario.get("evidence_policy", {})
-    r = ev.get("receipt") or {}
-    if policy.get("receipt_must_name_island") and r.get("cluster_id") != isl["id"]:
-        return False
-    try:
-        age = (date.fromisoformat(scenario["as_of"]) - date.fromisoformat(r.get("as_of", ""))).days
-    except ValueError:
-        return False
-    return age <= policy.get("max_receipt_age_days", 10**9)
+    return receipt_problem(isl, scenario) is None
 
 
 def plan(scenario: dict) -> dict:

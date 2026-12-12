@@ -4,8 +4,8 @@
   "journey": "double counting",
   "title": "One pod listed twice by two systems",
   "evidence": "ASSUMPTION",
-  "as_of": "2026-12-11",
-  "notes": "Red-team item: the same devices must not be counted in two clusters. Both listings share physical pool pod-1 of 256 accelerators.",
+  "as_of": "2026-12-12",
+  "notes": "Red-team item: the same devices must not be counted in two clusters. Both listings share physical pool pod-1 of 256 accelerators, so only one of the two identical 200-accelerator jobs can run; either one is correct.",
   "horizon_hours": 720,
   "islands": [
     {
@@ -67,11 +67,14 @@
     "hot_swap_minutes": 30,
     "events": [],
     "expect": {
-      "must_place_qualified": [
-        "train-200a"
-      ],
-      "must_refuse": [
-        "train-200b"
+      "exactly_one_of": [
+        {
+          "jobs": [
+            "train-200a",
+            "train-200b"
+          ],
+          "reason": "physical pool exhausted"
+        }
       ]
     }
   }
