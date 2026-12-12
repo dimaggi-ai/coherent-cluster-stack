@@ -15,18 +15,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Run M2 Docker Compose harness (FRR live fault injection + Stack + Prometheus)
+      - name: Run M2+M3 Docker Compose harness (FRR live fault + Stack + M3 Serving + Prometheus)
         run: |
           docker compose -f docker/docker-compose.yml up --build -d
           sleep 10
           curl -sf http://localhost:9400/metrics | grep 'coherent_cluster_observed_fault_recovery_seconds.*evidence_class="EMULATED-MEASURED"'
           curl -sf http://localhost:9400/metrics | grep 'coherent_cluster_simulated_recovery_seconds.*evidence_class="SIMULATED"'
+          curl -sf http://localhost:9401/metrics | grep 'coherent_stack_serving_cpu_tpm'
+          curl -sf http://localhost:9401/m3/j5 | grep '"passed": true'
+          curl -sf -X POST http://localhost:9401/v1/completions -H 'Content-Type: application/json' -d '{"prompt":"coherent cluster smoke","max_tokens":12}' | grep '"tokens_per_minute"'
           python3 - <<'PY'
-          import json, sys, urllib.request
+          import json, urllib.request
           for metric, expected_ev in [
               ("coherent_cluster_observed_fault_recovery_seconds", "EMULATED-MEASURED"),
               ("coherent_cluster_simulated_recovery_seconds", "SIMULATED"),
               ("coherent_cluster_journey_pass", None),
+              ("coherent_stack_serving_cpu_tpm", "EMULATED-MEASURED"),
+              ("coherent_stack_dispatch_refused_islands", "SIMULATED"),
           ]:
               url = f"http://localhost:9090/api/v1/query?query={metric}"
               with urllib.request.urlopen(url, timeout=10) as resp:
