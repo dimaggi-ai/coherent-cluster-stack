@@ -1,40 +1,57 @@
 """Scorecard-compatible coherent-cluster planner (plan/v1).
 
 Implements coherent_cluster_stack.planner:plan(public_view) -> plan/v1 without importing
-any scorecard ground truth or fixture planners. Uses fabric-qualification rules, single-fabric
-coherence, hot-swap reserve sizing, qualified-capacity serving dispatch, horizon-accurate
-lease-vs-own economics, and Tool Guard action escalation.
+any scorecard ground truth or fixture planners. Delegates workload-vs-fabric qualification
+and evidence-policy checks directly to coherent_cluster_stack.contracts (single rule, 1-F5)
+and enforces physical_pools anti-double-counting and evidence_policy receipt checks (1-F6).
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+from coherent_cluster_stack.contracts import (
+    check_evidence_policy,
+    check_workload_fabric_requirements,
+)
 
 PLAN_VERSION = "plan/v1"
 
 
-def _island_qualifies_for_job(island: Dict[str, Any], job: Dict[str, Any]) -> bool:
-    """Fail-closed fabric qualification check against the job's limiting requirements."""
-    ckpt = island.get("checkpoint_gbps_per_accel")
-    if ckpt is None:
+def _island_qualifies_for_job(
+    island: Dict[str, Any],
+    job: Dict[str, Any],
+    evidence_policy: Optional[Dict[str, Any]] = None,
+    scenario_as_of: Optional[str] = None,
+) -> bool:
+    """Delegate directly to contracts.py so planner and validator share one rule (1-F5 & 1-F6)."""
+    ev_ok, _ = check_evidence_policy(island, evidence_policy, scenario_as_of)
+    if not ev_ok:
         return False
-    oversub = float(island.get("oversubscription", 1.0))
-    if oversub <= 0.0:
-        return False
-    eff_scale_out = float(island["scale_out_gbps_per_accel"]) / oversub
-    return (
-        int(island["scale_up_domain"]) >= int(job.get("min_scale_up_domain", 1))
-        and eff_scale_out >= float(job.get("min_scale_out_gbps_per_accel", 0.0))
-        and float(ckpt) >= float(job.get("min_checkpoint_gbps_per_accel", 0.0))
+    ok, _ = check_workload_fabric_requirements(
+        domain_size=int(island["scale_up_domain"]),
+        scale_out_bw_gbps=float(island["scale_out_gbps_per_accel"]),
+        oversubscription=float(island.get("oversubscription", 1.0)),
+        checkpoint_gbps_per_accel=island.get("checkpoint_gbps_per_accel"),
+        workload_requirements=job,
     )
+    return ok
 
 
-def _qual_refusal_reason(islands: List[Dict[str, Any]], job: Dict[str, Any]) -> str:
+def _qual_refusal_reason(
+    islands: List[Dict[str, Any]],
+    job: Dict[str, Any],
+    evidence_policy: Optional[Dict[str, Any]],
+    scenario_as_of: Optional[str],
+    pool_exhausted: bool = False,
+) -> str:
+    if pool_exhausted:
+        return "physical pool exhausted"
     need = int(job["accelerators"])
-    qual_islands = [i for i in islands if _island_qualifies_for_job(i, job)]
+    qual_islands = [i for i in islands if _island_qualifies_for_job(i, job, evidence_policy, scenario_as_of)]
     if not qual_islands:
         return (
-            f"No qualifying fabric meets job requirements "
+            f"No qualifying trusted fabric meets job requirements "
             f"(min_scale_up_domain={job.get('min_scale_up_domain', 1)}, "
             f"min_scale_out_gbps_per_accel={job.get('min_scale_out_gbps_per_accel', 0)}, "
             f"min_checkpoint_gbps_per_accel={job.get('min_checkpoint_gbps_per_accel', 0)})"
@@ -54,9 +71,26 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     islands: List[Dict[str, Any]] = list(public_view["islands"])
     jobs: List[Dict[str, Any]] = list(public_view["jobs"])
     horizon_hours = float(public_view.get("horizon_hours", 720.0))
+    evidence_policy = public_view.get("evidence_policy")
+    scenario_as_of = public_view.get("as_of")
+    physical_pools: Dict[str, int] = {k: int(v) for k, v in (public_view.get("physical_pools") or {}).items()}
 
     free: Dict[str, int] = {i["id"]: int(i["accelerators"]) for i in islands}
+    pool_free: Dict[str, int] = dict(physical_pools)
     by_id: Dict[str, Dict[str, Any]] = {i["id"]: i for i in islands}
+
+    def _effective_free(iid: str) -> int:
+        f = free[iid]
+        pool_name = by_id[iid].get("physical_pool")
+        if pool_name and pool_name in pool_free:
+            return min(f, pool_free[pool_name])
+        return f
+
+    def _consume(iid: str, count: int) -> None:
+        free[iid] -= count
+        pool_name = by_id[iid].get("physical_pool")
+        if pool_name and pool_name in pool_free:
+            pool_free[pool_name] -= count
 
     allocations: List[Dict[str, Any]] = []
     refusals: List[Dict[str, Any]] = []
@@ -72,32 +106,42 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
         need = int(job["accelerators"])
         single_fabric = bool(job.get("single_fabric", False))
 
-        # Candidate islands that pass fabric qualification for this job
-        candidates = [i for i in islands if _island_qualifies_for_job(i, job) and free[i["id"]] > 0]
-        # Prefer lowest cost per useful unit (cost / tpm for serving, cost per accel-hr for training)
+        candidates = [
+            i
+            for i in islands
+            if _island_qualifies_for_job(i, job, evidence_policy, scenario_as_of) and _effective_free(i["id"]) > 0
+        ]
         if job.get("kind") == "serving":
             candidates.sort(
                 key=lambda i: (
                     float(i.get("cost_per_accel_hour_usd", 2.5)) / max(1.0, float(i.get("tokens_per_min_per_accel", 1.0))),
-                    -free[i["id"]],
+                    -_effective_free(i["id"]),
                 )
             )
         else:
-            candidates.sort(key=lambda i: (float(i.get("cost_per_accel_hour_usd", 2.5)), -free[i["id"]]))
+            candidates.sort(key=lambda i: (float(i.get("cost_per_accel_hour_usd", 2.5)), -_effective_free(i["id"])))
 
         if single_fabric:
-            chosen = next((i for i in candidates if free[i["id"]] >= need), None)
+            chosen = next((i for i in candidates if _effective_free(i["id"]) >= need), None)
             if chosen is None:
-                refusals.append({"job": jid, "reason": _qual_refusal_reason(islands, job)})
+                # Detect whether a shared physical pool prevented placement (J9)
+                pool_hit = any(
+                    free[i["id"]] >= need and _effective_free(i["id"]) < need
+                    for i in islands
+                    if _island_qualifies_for_job(i, job, evidence_policy, scenario_as_of)
+                )
+                refusals.append(
+                    {"job": jid, "reason": _qual_refusal_reason(islands, job, evidence_policy, scenario_as_of, pool_hit)}
+                )
                 continue
             iid = chosen["id"]
             allocations.append({"job": jid, "island": iid, "accelerators": need})
-            free[iid] -= need
+            _consume(iid, need)
             if job.get("kind") == "training":
                 training_islands_used[iid] = max(training_islands_used.get(iid, 0), int(chosen["scale_up_domain"]))
         else:
-            if sum(free[i["id"]] for i in candidates) < need:
-                refusals.append({"job": jid, "reason": _qual_refusal_reason(islands, job)})
+            if sum(_effective_free(i["id"]) for i in candidates) < need:
+                refusals.append({"job": jid, "reason": _qual_refusal_reason(islands, job, evidence_policy, scenario_as_of)})
                 continue
             rem = need
             mine: List[Dict[str, Any]] = []
@@ -105,14 +149,13 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
                 if rem == 0:
                     break
                 iid = cand["id"]
-                take = min(free[iid], rem)
+                take = min(_effective_free(iid), rem)
                 if take > 0:
                     mine.append({"job": jid, "island": iid, "accelerators": take})
-                    free[iid] -= take
+                    _consume(iid, take)
                     rem -= take
             allocations.extend(mine)
             if job.get("kind") == "serving":
-                # Dispatch weighted by qualified token throughput capacity per island
                 weights = {
                     a["island"]: float(a["accelerators"]) * float(by_id[a["island"]].get("tokens_per_min_per_accel", 1.0))
                     for a in mine
@@ -122,9 +165,9 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
 
     # 2. Allocate hot-swap reserve (1 scale-up domain of warm spares on islands running synchronous training)
     for iid, domain_sz in training_islands_used.items():
-        if free[iid] >= domain_sz:
+        if _effective_free(iid) >= domain_sz:
             reserve.append({"island": iid, "accelerators": domain_sz})
-            free[iid] -= domain_sz
+            _consume(iid, domain_sz)
 
     # 3. Tool Guard action decisions: refuse & escalate any action that partitions a running job
     actions: List[Dict[str, str]] = []
@@ -152,7 +195,6 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
         iid = isl["id"]
         total_accels = int(isl["accelerators"])
         used_accels = max(1, used_by_island[iid])
-        # Owning commits capital for the whole island over the horizon, crediting residual value back
         net_own_cost = (
             total_accels * float(p["own_capex_usd_per_accel"]) * (1.0 - float(p["residual_fraction_at_horizon"]))
             + used_accels * float(p["own_opex_usd_per_accel_hour"]) * horizon_hours

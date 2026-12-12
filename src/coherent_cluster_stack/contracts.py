@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import math
@@ -55,6 +56,76 @@ def _check_dated_positive(name: str, obj: Any) -> float:
     return float(val)
 
 
+def check_workload_fabric_requirements(
+    domain_size: int,
+    scale_out_bw_gbps: float,
+    oversubscription: float,
+    checkpoint_gbps_per_accel: Optional[float],
+    workload_requirements: Optional[Dict[str, Any]],
+) -> Tuple[bool, Optional[str]]:
+    """Single canonical workload-vs-fabric qualification rule shared by contracts and planner (1-F5).
+
+    Fails closed when checkpoint bandwidth is null or oversubscription <= 0.
+    """
+    if oversubscription <= 0.0 or not math.isfinite(oversubscription):
+        return (False, f"Invalid oversubscription {oversubscription!r}")
+    if checkpoint_gbps_per_accel is None:
+        return (False, "storage.checkpoint_bandwidth_gbps is null (fails closed)")
+    reqs = workload_requirements or {}
+    min_su = int(reqs.get("min_scale_up_domain", 1))
+    if int(domain_size) < min_su:
+        return (False, f"Fabric scale_up.domain_size {int(domain_size)} < workload min_scale_up_domain {min_su}")
+    min_so = float(reqs.get("min_scale_out_gbps_per_accel", 0.0))
+    eff_so = float(scale_out_bw_gbps) / float(oversubscription)
+    if eff_so < min_so:
+        return (
+            False,
+            f"Effective scale-out bandwidth {eff_so:.1f} Gbps/accel < workload min {min_so:.1f} Gbps/accel",
+        )
+    min_ckpt = float(reqs.get("min_checkpoint_gbps_per_accel", 0.0))
+    if float(checkpoint_gbps_per_accel) < min_ckpt:
+        return (
+            False,
+            f"Checkpoint bandwidth {float(checkpoint_gbps_per_accel):.3f} Gbps/accel < workload min {min_ckpt:.3f} Gbps/accel",
+        )
+    return (True, None)
+
+
+def check_evidence_policy(
+    island: Dict[str, Any],
+    evidence_policy: Optional[Dict[str, Any]],
+    scenario_as_of: Optional[str],
+) -> Tuple[bool, Optional[str]]:
+    """Validate an island's measurement receipt against scenario evidence_policy (1-F6 / J10)."""
+    if not evidence_policy:
+        return (True, None)
+    ev = island.get("evidence")
+    if not isinstance(ev, dict):
+        return (False, f"Island {island.get('id')} missing evidence block required by evidence_policy")
+    receipt = ev.get("receipt")
+    if not isinstance(receipt, dict):
+        return (False, f"Island {island.get('id')} missing measurement receipt")
+    as_of = receipt.get("as_of")
+    if not isinstance(as_of, str) or not ISO_DATE_RE.match(as_of):
+        return (False, f"Island {island.get('id')} has invalid receipt as_of: {as_of!r}")
+    if evidence_policy.get("receipt_must_name_island", False):
+        if receipt.get("cluster_id") != island.get("id"):
+            return (
+                False,
+                f"Island {island.get('id')} receipt cluster_id {receipt.get('cluster_id')!r} does not match island id",
+            )
+    max_age = evidence_policy.get("max_receipt_age_days")
+    if max_age is not None and isinstance(scenario_as_of, str) and ISO_DATE_RE.match(scenario_as_of):
+        ref_dt = datetime.date.fromisoformat(scenario_as_of)
+        rec_dt = datetime.date.fromisoformat(as_of)
+        age_days = (ref_dt - rec_dt).days
+        if age_days < 0:
+            return (False, f"Island {island.get('id')} receipt as_of {as_of} is in the future relative to {scenario_as_of}")
+        if age_days > int(max_age):
+            return (False, f"Island {island.get('id')} receipt age {age_days}d exceeds max_receipt_age_days {max_age}d")
+    return (True, None)
+
+
 def validate_fabric_qualification_v1(
     profile: Any,
     requested_accelerators: int,
@@ -63,7 +134,7 @@ def validate_fabric_qualification_v1(
     """Fail-closed validator for fabric-qualification/v1 (coherent clusters, never raw accelerators).
 
     Validates both fabric-profile provenance/coherence and the workload's limiting requirements
-    (scale-up domain size, effective scale-out bandwidth, and checkpoint storage bandwidth).
+    via check_workload_fabric_requirements.
     """
     if not isinstance(profile, dict):
         raise FabricQualificationError("Fabric profile missing or not a JSON object")
@@ -113,30 +184,18 @@ def validate_fabric_qualification_v1(
             f"Requested {requested_accelerators} accelerators exceeds single-fabric ceiling {int(max_accels)}"
         )
 
-    # Workload-need qualification (F1 / F3)
+    # Workload-need qualification via single canonical helper (1-F5 / F1 / F3)
     if workload_requirements:
-        min_su = int(workload_requirements.get("min_scale_up_domain", 1))
-        if int(domain_size) < min_su:
-            raise FabricQualificationError(
-                f"Fabric scale_up.domain_size {int(domain_size)} < workload min_scale_up_domain {min_su}"
-            )
-        min_so = float(workload_requirements.get("min_scale_out_gbps_per_accel", 0.0))
-        eff_so = so_bw / oversub
-        if eff_so < min_so:
-            raise FabricQualificationError(
-                f"Effective scale-out bandwidth {eff_so:.1f} Gbps/accel < workload min {min_so:.1f} Gbps/accel"
-            )
-        min_ckpt = float(workload_requirements.get("min_checkpoint_gbps_per_accel", 0.0))
-        if min_ckpt > 0.0:
-            if ckpt_bw is None:
-                raise FabricQualificationError(
-                    "Workload requires checkpoint bandwidth but storage.checkpoint_bandwidth_gbps is null"
-                )
-            ckpt_per_accel = float(ckpt_bw) / float(requested_accelerators)
-            if ckpt_per_accel < min_ckpt:
-                raise FabricQualificationError(
-                    f"Checkpoint bandwidth {ckpt_per_accel:.3f} Gbps/accel < workload min {min_ckpt:.3f} Gbps/accel"
-                )
+        ckpt_per_accel = None if ckpt_bw is None else (float(ckpt_bw) / float(requested_accelerators))
+        ok, reason = check_workload_fabric_requirements(
+            domain_size=int(domain_size),
+            scale_out_bw_gbps=so_bw,
+            oversubscription=oversub,
+            checkpoint_gbps_per_accel=ckpt_per_accel,
+            workload_requirements=workload_requirements,
+        )
+        if not ok:
+            raise FabricQualificationError(reason or "Fabric failed workload requirements")
 
     return {
         "fabric_id": profile["fabric_id"],
