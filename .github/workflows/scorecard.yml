@@ -1,0 +1,21 @@
+name: scorecard
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  scorecard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m unittest tests.test_scorecard -v
+        env: {PYTHONDONTWRITEBYTECODE: "1"}
+      - run: python -m scorecard.run
+      - run: python -m scorecard.run --planner reference_fixture_planner:plan
+        env: {PYTHONPATH: "tests:."}
