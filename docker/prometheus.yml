@@ -7,4 +7,3 @@ scrape_configs:
       - targets: ["coherent-stack:9400"]
         labels:
           harness: "m2-docker"
-          evidence_class: "EMULATED-MEASURED"

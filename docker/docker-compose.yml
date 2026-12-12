@@ -4,7 +4,10 @@ services:
     container_name: ccs-frr-fabric
     cap_add:
       - NET_ADMIN
-    command: ["sh", "-c", "sleep 120"]
+    volumes:
+      - ./frr_j4_fault.sh:/scripts/frr_j4_fault.sh:ro
+      - m2-telemetry:/run/m2-telemetry
+    command: ["sh", "/scripts/frr_j4_fault.sh"]
 
   coherent-stack:
     build:
@@ -15,7 +18,23 @@ services:
       - "9400:9400"
     depends_on:
       - frr-fabric
-    command: ["python3", "-m", "coherent_cluster_stack.m2_harness", "--mode", "docker", "--serve-seconds", "15"]
+    volumes:
+      - m2-telemetry:/run/m2-telemetry:ro
+    command:
+      [
+        "python3",
+        "-m",
+        "coherent_cluster_stack.m2_harness",
+        "--mode",
+        "docker",
+        "--fault-receipt",
+        "/run/m2-telemetry/frr_j4_fault_receipt.json",
+        "--wait-receipt-seconds",
+        "10",
+        "--require-live-fault",
+        "--serve-seconds",
+        "20",
+      ]
 
   prometheus:
     image: prom/prometheus:v3.17.0
@@ -26,3 +45,6 @@ services:
       - "9090:9090"
     depends_on:
       - coherent-stack
+
+volumes:
+  m2-telemetry:
