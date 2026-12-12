@@ -33,8 +33,19 @@ services:
         "10",
         "--require-live-fault",
         "--serve-seconds",
-        "20",
+        "25",
       ]
+
+  m3-serving:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: ccs-m3-serving
+    ports:
+      - "9401:9401"
+    depends_on:
+      - coherent-stack
+    command: ["python3", "-m", "coherent_cluster_stack.m3_serving_dispatch", "--mode", "docker", "--port", "9401", "--serve-seconds", "25"]
 
   prometheus:
     image: prom/prometheus:v3.17.0
@@ -45,6 +56,7 @@ services:
       - "9090:9090"
     depends_on:
       - coherent-stack
+      - m3-serving
 
 volumes:
   m2-telemetry:
