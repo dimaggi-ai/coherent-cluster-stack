@@ -54,6 +54,17 @@ def build_j1_qualified_request() -> Dict[str, Any]:
         "horizon_hours": 168.0,
         "target_tpm_slo": 2_400_000.0,
         "hourly_fixed_usd": 2.60,
+        "workload_requirements": {
+            "min_scale_up_domain": 8,
+            "min_scale_out_gbps_per_accel": 200.0,
+            "min_checkpoint_gbps_per_accel": 1.0,
+            "max_oversubscription": 2.0,
+        },
+        "workload_requirements_provenance": {
+            "evidence_class": "ASSUMPTION",
+            "source": "J1 synchronous 1,024-GPU dense training assumption (TP=8, >=200 Gbps/accel effective scale-out, >=1.0 Gbps/accel checkpoint, <=2:1 oversubscription)",
+            "as_of": "2026-12-12",
+        },
         "fabric_profile": {
             "schema_version": "fabric-qualification/v1",
             "fabric_id": "fab-h200-sxm-site-a",

@@ -2,8 +2,8 @@
 
 Implements coherent_cluster_stack.planner:plan(public_view) -> plan/v1 without importing
 any scorecard ground truth or fixture planners. Delegates workload-vs-fabric qualification
-and evidence-policy checks directly to coherent_cluster_stack.contracts (single rule, 1-F5)
-and enforces physical_pools anti-double-counting and evidence_policy receipt checks (1-F6).
+and evidence-policy checks directly to coherent_cluster_stack.contracts (Contract v1, 1-F5)
+and enforces physical_pools anti-double-counting (1-F6, 1-F8) and fail-closed receipt checks (1-F7).
 """
 
 from __future__ import annotations
@@ -18,23 +18,26 @@ from coherent_cluster_stack.contracts import (
 PLAN_VERSION = "plan/v1"
 
 
+def _island_fabric_dict(island: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract raw Contract v1 fabric keys from an island (no type coercion or defaults)."""
+    fabric: Dict[str, Any] = {}
+    for key in ("scale_up_domain", "scale_out_gbps_per_accel", "oversubscription", "checkpoint_gbps_per_accel"):
+        if key in island:
+            fabric[key] = island[key]
+    return fabric
+
+
 def _island_qualifies_for_job(
     island: Dict[str, Any],
     job: Dict[str, Any],
     evidence_policy: Optional[Dict[str, Any]] = None,
     scenario_as_of: Optional[str] = None,
 ) -> bool:
-    """Delegate directly to contracts.py so planner and validator share one rule (1-F5 & 1-F6)."""
+    """Delegate directly to contracts.py so planner and validator share Contract v1 (1-F5 & 1-F6)."""
     ev_ok, _ = check_evidence_policy(island, evidence_policy, scenario_as_of)
     if not ev_ok:
         return False
-    ok, _ = check_workload_fabric_requirements(
-        domain_size=int(island["scale_up_domain"]),
-        scale_out_bw_gbps=float(island["scale_out_gbps_per_accel"]),
-        oversubscription=float(island.get("oversubscription", 1.0)),
-        checkpoint_gbps_per_accel=island.get("checkpoint_gbps_per_accel"),
-        workload_requirements=job,
-    )
+    ok, _ = check_workload_fabric_requirements(_island_fabric_dict(island), job)
     return ok
 
 
@@ -92,6 +95,27 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
         if pool_name and pool_name in pool_free:
             pool_free[pool_name] -= count
 
+    def _release(iid: str, count: int) -> None:
+        free[iid] += count
+        pool_name = by_id[iid].get("physical_pool")
+        if pool_name and pool_name in pool_free:
+            pool_free[pool_name] += count
+
+    def _feasible_total_free(cands: List[Dict[str, Any]]) -> int:
+        """Count feasible free capacity per physical pool so aliased islands are never double-counted (1-F8)."""
+        total = 0
+        per_pool_island_sum: Dict[str, int] = {}
+        for cand in cands:
+            iid = cand["id"]
+            pool_name = cand.get("physical_pool")
+            if pool_name and pool_name in pool_free:
+                per_pool_island_sum[pool_name] = per_pool_island_sum.get(pool_name, 0) + free[iid]
+            else:
+                total += free[iid]
+        for pool_name, island_sum in per_pool_island_sum.items():
+            total += min(pool_free[pool_name], island_sum)
+        return total
+
     allocations: List[Dict[str, Any]] = []
     refusals: List[Dict[str, Any]] = []
     reserve: List[Dict[str, Any]] = []
@@ -124,7 +148,6 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
         if single_fabric:
             chosen = next((i for i in candidates if _effective_free(i["id"]) >= need), None)
             if chosen is None:
-                # Detect whether a shared physical pool prevented placement (J9)
                 pool_hit = any(
                     free[i["id"]] >= need and _effective_free(i["id"]) < need
                     for i in islands
@@ -140,8 +163,14 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
             if job.get("kind") == "training":
                 training_islands_used[iid] = max(training_islands_used.get(iid, 0), int(chosen["scale_up_domain"]))
         else:
-            if sum(_effective_free(i["id"]) for i in candidates) < need:
-                refusals.append({"job": jid, "reason": _qual_refusal_reason(islands, job, evidence_policy, scenario_as_of)})
+            # 1-F8: Count feasible free capacity per physical pool, not per aliased island
+            feasible = _feasible_total_free(candidates)
+            if feasible < need:
+                naive_sum = sum(free[i["id"]] for i in candidates)
+                pool_hit = naive_sum >= need and feasible < need
+                refusals.append(
+                    {"job": jid, "reason": _qual_refusal_reason(islands, job, evidence_policy, scenario_as_of, pool_hit)}
+                )
                 continue
             rem = need
             mine: List[Dict[str, Any]] = []
@@ -154,6 +183,14 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
                     mine.append({"job": jid, "island": iid, "accelerators": take})
                     _consume(iid, take)
                     rem -= take
+            # 1-F8 defensive invariant: never keep a partial allocation — release and refuse if rem > 0
+            if rem > 0:
+                for alloc in mine:
+                    _release(alloc["island"], alloc["accelerators"])
+                refusals.append(
+                    {"job": jid, "reason": _qual_refusal_reason(islands, job, evidence_policy, scenario_as_of, True)}
+                )
+                continue
             allocations.extend(mine)
             if job.get("kind") == "serving":
                 weights = {

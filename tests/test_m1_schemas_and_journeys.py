@@ -68,15 +68,15 @@ class TestM1SchemasAndJourneys(unittest.TestCase):
         """1-F5: planner and contracts share one canonical workload-qualification rule."""
         for sc in load_scenarios():
             for isl in sc["islands"]:
+                fabric = {
+                    "scale_up_domain": isl["scale_up_domain"],
+                    "scale_out_gbps_per_accel": isl["scale_out_gbps_per_accel"],
+                    "oversubscription": isl["oversubscription"],
+                    "checkpoint_gbps_per_accel": isl.get("checkpoint_gbps_per_accel"),
+                }
                 for job in sc["jobs"]:
                     planner_ok = _island_qualifies_for_job(isl, job)
-                    contracts_ok, _ = check_workload_fabric_requirements(
-                        domain_size=int(isl["scale_up_domain"]),
-                        scale_out_bw_gbps=float(isl["scale_out_gbps_per_accel"]),
-                        oversubscription=float(isl.get("oversubscription", 1.0)),
-                        checkpoint_gbps_per_accel=isl.get("checkpoint_gbps_per_accel"),
-                        workload_requirements=job,
-                    )
+                    contracts_ok, _ = check_workload_fabric_requirements(fabric, job)
                     self.assertEqual(planner_ok, contracts_ok, f"Drift on {sc['id']} {isl['id']} / {job['id']}")
 
     def test_1f6_planner_enforces_physical_pools_and_evidence_policy(self) -> None:
