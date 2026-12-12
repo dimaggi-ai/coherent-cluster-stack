@@ -1,0 +1,50 @@
+services:
+  frr-fabric:
+    image: quay.io/frrouting/frr:10.7.1
+    container_name: ccs-frr-fabric
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ./frr_j4_fault.sh:/scripts/frr_j4_fault.sh:ro
+      - m2-telemetry:/run/m2-telemetry
+    command: ["sh", "/scripts/frr_j4_fault.sh"]
+
+  coherent-stack:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: ccs-stack-runner
+    ports:
+      - "9400:9400"
+    depends_on:
+      - frr-fabric
+    volumes:
+      - m2-telemetry:/run/m2-telemetry:ro
+    command:
+      [
+        "python3",
+        "-m",
+        "coherent_cluster_stack.m2_harness",
+        "--mode",
+        "docker",
+        "--fault-receipt",
+        "/run/m2-telemetry/frr_j4_fault_receipt.json",
+        "--wait-receipt-seconds",
+        "10",
+        "--require-live-fault",
+        "--serve-seconds",
+        "20",
+      ]
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    container_name: ccs-prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - coherent-stack
+
+volumes:
+  m2-telemetry:

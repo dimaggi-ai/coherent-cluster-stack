@@ -1,0 +1,42 @@
+name: M2 Docker Emulation Smoke
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  docker-m2-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run M2 Docker Compose harness (FRR live fault injection + Stack + Prometheus)
+        run: |
+          docker compose -f docker/docker-compose.yml up --build -d
+          sleep 10
+          curl -sf http://localhost:9400/metrics | grep 'coherent_cluster_observed_fault_recovery_seconds.*evidence_class="EMULATED-MEASURED"'
+          curl -sf http://localhost:9400/metrics | grep 'coherent_cluster_simulated_recovery_seconds.*evidence_class="SIMULATED"'
+          python3 - <<'PY'
+          import json, sys, urllib.request
+          for metric, expected_ev in [
+              ("coherent_cluster_observed_fault_recovery_seconds", "EMULATED-MEASURED"),
+              ("coherent_cluster_simulated_recovery_seconds", "SIMULATED"),
+              ("coherent_cluster_journey_pass", None),
+          ]:
+              url = f"http://localhost:9090/api/v1/query?query={metric}"
+              with urllib.request.urlopen(url, timeout=10) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              assert data.get("status") == "success", f"PromQL failed for {metric}: {data}"
+              results = data.get("data", {}).get("result", [])
+              assert len(results) >= 1, f"4-F4: PromQL returned empty result for {metric}: {data}"
+              if expected_ev is not None:
+                  classes = {r.get("metric", {}).get("evidence_class") for r in results}
+                  assert expected_ev in classes, f"Expected {expected_ev} in {classes} for {metric}"
+              print(f"PromQL OK: {metric} -> {len(results)} series")
+          PY
+          docker compose -f docker/docker-compose.yml down -v
