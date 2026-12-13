@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import copy
+import datetime
 import json
 import threading
 import unittest
@@ -10,7 +10,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from coherent_cluster_stack.contracts import ToolGuardGate
 from coherent_cluster_stack.m3_serving_dispatch import (
+    _handle_completions_post,
     CpuRealTokenBackend,
     OpenAICompatibleHttpBackend,
     ServingSample,
@@ -74,8 +76,9 @@ class TestM3ServingDispatch(unittest.TestCase):
         class FixedSimulatedBackend:
             name = "fixture"
 
-            def generate(self, prompt: str, max_tokens: int, as_of: str = "2026-12-12") -> ServingSample:
-                return ServingSample("fixture", 1, 1, 8.0, 7.0, 15.0, 123.0, "fixture", "SIMULATED", as_of, receipt=None)
+            def generate(self, prompt: str, max_tokens: int, as_of: str | None = None) -> ServingSample:
+                today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+                return ServingSample("fixture", 1, 1, 8.0, 7.0, 15.0, 123.0, "fixture", "SIMULATED", today, receipt=None)
 
         rep = dispatch_serving_spike(backend=FixedSimulatedBackend())
         self.assertEqual(rep["live_cpu_serving"]["evidence_class"], "SIMULATED")
@@ -164,6 +167,165 @@ class TestM3ServingDispatch(unittest.TestCase):
             self.assertFalse(nan_rep["passed"])
         finally:
             t.join(timeout=5)
+
+
+
+class TestObservationTimes(unittest.TestCase):
+    """5-F6. All network code here uses local mocks."""
+
+    before = datetime.datetime(2030, 12, 31, 23, 59, 59, tzinfo=datetime.timezone.utc)
+    after = before + datetime.timedelta(seconds=1)
+    clock_path = "coherent_cluster_stack.m3_serving_dispatch._utc_now"
+    response = {"choices": [{"text": "token"}], "usage": {"completion_tokens": 1}}
+
+    def test_cpu_observes_each_completion_and_refuses_forged_dates(self):
+        backend = CpuRealTokenBackend(hidden_dim=8)
+        with patch(self.clock_path, side_effect=[self.before, self.after, self.after, self.after]):
+            first = backend.generate("probe", 1)
+            second = backend.generate("probe", 1)
+            with self.assertRaises(ValueError):
+                backend.generate("probe", 1, as_of="2030-12-31")
+            recovered = backend.generate("probe", 1, as_of="2031-01-01")
+        for sample, date in ((first, "2030-12-31"), (second, "2031-01-01"), (recovered, "2031-01-01")):
+            self.assertEqual(sample.as_of, date)
+            self.assertEqual(sample.receipt["as_of"], date)
+            self.assertTrue(sample.receipt["observed_at"].startswith(date + "T"))
+            self.assertTrue(sample.receipt["observed_at"].endswith("Z"))
+        self.assertNotEqual(second.receipt["run_id"], recovered.receipt["run_id"])
+
+    def test_j5_spanning_midnight_keeps_per_probe_dates_and_model_provenance(self):
+        with patch(self.clock_path, side_effect=[self.before] * 2 + [self.after] * 3):
+            report = dispatch_serving_spike()
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["as_of"], "2031-01-01")
+        self.assertEqual(report["observed_as_of"], "2031-01-01")
+        self.assertEqual(report["observed_at"], "2031-01-01T00:00:00Z")
+        live = report["live_cpu_serving"]
+        self.assertEqual(live["observed_as_of"], "2031-01-01")
+        self.assertEqual([r["as_of"] for r in live["receipts"]], ["2030-12-31"] * 2 + ["2031-01-01"] * 2)
+        self.assertEqual(len({r["run_id"] for r in live["receipts"]}), 4)
+        self.assertEqual(report["dispatch"]["model_assumptions_as_of"], "2026-12-12")
+        self.assertEqual(report["dispatch"]["evidence_class"], "SIMULATED")
+
+    def test_j5_earlier_evaluation_does_not_relabel_probes(self):
+        with patch(self.clock_path, return_value=self.after):
+            for bad in ("2031-01-02", "2030-02-30", True):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    dispatch_serving_spike(as_of=bad)
+            report = dispatch_serving_spike(as_of="2026-12-12")
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["as_of"], "2026-12-12")
+        self.assertEqual(report["observed_as_of"], "2031-01-01")
+        self.assertEqual([r["as_of"] for r in report["live_cpu_serving"]["receipts"]], ["2031-01-01"] * 4)
+
+    def test_injected_clocks_use_utc_and_remain_fixtures(self):
+        zone = datetime.timezone(datetime.timedelta(hours=3))
+        times = iter([self.before.astimezone(zone), self.after.astimezone(zone)])
+        backend = CpuRealTokenBackend(hidden_dim=8, clock=lambda: next(times))
+        for date in ("2030-12-31", "2031-01-01"):
+            sample = backend.generate("probe", 1, as_of=date)
+            self.assertEqual(sample.as_of, date)
+            self.assertIsNone(sample.receipt)
+            self.assertEqual(sample.evidence_class, "SIMULATED")
+        report = dispatch_serving_spike(clock=lambda: self.before.astimezone(zone))
+        self.assertEqual(report["as_of"], "2030-12-31")
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["live_cpu_serving"]["receipts"], [])
+        self.assertEqual(report["live_cpu_serving"]["evidence_class"], "SIMULATED")
+        self.assertIsNone(report["live_cpu_serving"]["measured_tokens_per_minute"])
+        for bad in (self.before.replace(tzinfo=None), "2030-12-31", None):
+            with self.subTest(bad=bad), self.assertRaises((TypeError, ValueError)):
+                CpuRealTokenBackend(clock=lambda: bad).generate("bad", 1)
+
+    @patch("urllib.request.urlopen")
+    def test_http_observes_completion_and_rechecks_assertion_at_rollover(self, urlopen):
+        client = OpenAICompatibleHttpBackend("http://fixture")
+        urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(self.response).encode()
+        with patch(self.clock_path, return_value=self.before):
+            with self.assertRaises(ValueError):
+                client.generate("probe", 1, as_of="2099-01-01")
+            urlopen.assert_not_called()
+        with patch(self.clock_path, side_effect=[self.before, self.after]):
+            with self.assertRaises(ValueError):
+                client.generate("probe", 1, as_of="2030-12-31")
+        with patch(self.clock_path, return_value=self.after):
+            sample = client.generate("probe", 1)
+        self.assertEqual(sample.as_of, "2031-01-01")
+        self.assertEqual(sample.receipt["as_of"], sample.as_of)
+        self.assertEqual(sample.receipt["observed_at"], "2031-01-01T00:00:00Z")
+        self.assertIsNone(sample.ttft_ms)
+        fixture = OpenAICompatibleHttpBackend("http://fixture", clock=lambda: self.before).generate("probe", 1)
+        self.assertEqual(fixture.as_of, "2030-12-31")
+        self.assertEqual(fixture.evidence_class, "SIMULATED")
+        self.assertIsNone(fixture.receipt)
+
+    @patch("urllib.request.urlopen")
+    def test_http_cannot_promote_declared_simulations_or_invalid_usage(self, urlopen):
+        client = OpenAICompatibleHttpBackend("http://fixture")
+        for patch_body in (
+            {"telemetry": {"evidence_class": "SIMULATED", "ttft_ms": 1.0}},
+            {"telemetry": {"evidence_class": "EMULATED-MEASURED"}},
+            {"evidence_class": "SIMULATED"},
+            {"choices": []},
+            {"usage": {"completion_tokens": True}},
+            {"usage": {"completion_tokens": 2}},
+            {"usage": {}},
+        ):
+            with self.subTest(body=patch_body):
+                body = {**self.response, **patch_body}
+                urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(body).encode()
+                sample = client.generate("probe", 1)
+                self.assertEqual(sample.evidence_class, "SIMULATED")
+                self.assertIsNone(sample.receipt)
+                self.assertIsNone(sample.ttft_ms)
+
+    @patch("urllib.request.urlopen")
+    def test_http_server_receipt_must_cover_this_completion(self, urlopen):
+        client = OpenAICompatibleHttpBackend("http://fixture")
+        with patch(self.clock_path, return_value=self.after):
+            code, body = _handle_completions_post(b'{"max_tokens":1}', CpuRealTokenBackend(), ToolGuardGate())
+            self.assertEqual(code, 200)
+            telemetry = body["telemetry"]
+            for day, expected in (("2030-12-31", False), ("2031-01-02", False), ("2031-01-01", True)):
+                telemetry["as_of"] = telemetry["receipt"]["as_of"] = day
+                urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(body).encode()
+                sample = client.generate("probe", 1)
+                self.assertEqual(sample.receipt is not None, expected)
+                self.assertEqual(sample.ttft_ms is not None, expected)
+                self.assertEqual(sample.tpot_ms is not None, expected)
+
+    def test_j5_refuses_replayed_observations_from_custom_backend(self):
+        sample = CpuRealTokenBackend().generate("probe", 1)
+
+        class Replay:
+            name = sample.backend_name
+
+            def generate(self, prompt, max_tokens, as_of=None):
+                return sample
+
+        report = dispatch_serving_spike(backend=Replay())
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["dispatch"]["backend_ready"])
+        self.assertEqual(report["live_cpu_serving"]["receipts"], [])
+        self.assertEqual(report["live_cpu_serving"]["evidence_class"], "SIMULATED")
+        self.assertIsNone(report["live_cpu_serving"]["measured_tokens_per_minute"])
+        self.assertNotIn('evidence_class="EMULATED-MEASURED"', render_m3_prometheus_metrics(report))
+        gate = ToolGuardGate()
+        code, response = _handle_completions_post(b"{}", Replay(), gate)
+        self.assertEqual(code, 200)
+        self.assertEqual(response["telemetry"]["evidence_class"], "SIMULATED")
+        self.assertIsNone(response["telemetry"]["receipt"])
+
+    def test_http_handler_refuses_client_dates_then_recovers(self):
+        gate = ToolGuardGate()
+        backend = CpuRealTokenBackend(hidden_dim=8)
+        code, response = _handle_completions_post(b'{"as_of":"2099-01-01"}', backend, gate)
+        self.assertEqual(code, 400)
+        self.assertEqual(response["error"], "caller_as_of_not_allowed")
+        with patch(self.clock_path, return_value=self.before):
+            code, response = _handle_completions_post(b'{"max_tokens":1}', backend, gate)
+        self.assertEqual(code, 200)
+        self.assertEqual(response["telemetry"]["receipt"]["as_of"], "2030-12-31")
 
 
 if __name__ == "__main__":
