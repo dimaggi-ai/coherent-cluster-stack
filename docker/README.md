@@ -1,6 +1,30 @@
 # M2 Docker Emulation Harness
 
-This directory defines the M2 Docker emulation stack (`coherent-stack`, `frr-fabric`, and `prometheus`) for running Journey 3 (multi-site refusal) and Journey 4 (FRR dummy-rail link-flap observation alongside simulated 512-GPU hot-swap reserve cutover).
+[S] The [M2 harness](../src/coherent_cluster_stack/m2_harness.py) runs J3
+(multi-site refusal), J4 (simulated 512-GPU hot-swap with an optional observed
+FRR link flap), and three simulated [planner checks](../src/coherent_cluster_stack/m2_planner_checks.py).
+The command exits successfully only if all five journeys pass. Each journey
+exports its own `coherent_cluster_journey_pass` gauge, labelled `SIMULATED`.
+
+### Planner checks
+
+[S] The inputs come from the public decision fields of
+[the v1.1 scenarios at eefd391](https://github.com/dimaggi-ai/coherent-cluster-stack/tree/eefd391f61338c5b21b800d19a6a31e4fdad5bc9/scorecard/scenarios).
+The [tests](../tests/test_m2_planner_checks.py) pin each projection with SHA-256
+over compact JSON with sorted keys. The projection includes `scenario_version`,
+`id`, `evidence`, `as_of`, `horizon_hours`, `islands`, `jobs`, `proposed_actions`
+and either `physical_pools` or `evidence_policy` when present. At runtime the
+planner receives a fresh copy, with no evaluator, scenario files or answer key.
+
+| Journey | What the harness verifies |
+|---|---|
+| [S] J8 | Each job fits its assigned fabric after accounting for checkpoint bandwidth, scale-out bandwidth and oversubscription. Three jobs fit and three require refusal. |
+| [S] J9 | Either job can use the shared pod. Allocations and reserves across both listings count against one pool. |
+| [S] J10 | Either job can use the trusted island. All allocations and positive reserves require a matching receipt within the scenario's age limit. Receipt examples are synthetic inputs. |
+
+[J] Use these checks for integration regressions. Run the independent frozen
+scorecard separately for qualification. Neither test establishes physical
+cluster performance.
 
 ## Usage
 
