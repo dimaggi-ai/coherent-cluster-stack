@@ -1,4 +1,4 @@
-"""M2 Docker Emulation Harness: 3-Clock Telemetry, Live FRR Fault Injection, J3 & J4.
+"""M2 Docker Emulation Harness: 3-Clock Telemetry, Live FRR Fault Injection, J3/J4 and J8–J10.
 
 Maintains three strictly distinct clocks:
 - wall_clock_seconds     : real host/process monotonic elapsed seconds (always SIMULATED)
@@ -48,6 +48,7 @@ import time
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from coherent_cluster_stack.contracts import ToolGuardGate, _parse_iso_date
+from coherent_cluster_stack.m2_planner_checks import run_planner_checks
 from coherent_cluster_stack.pipeline import (
     build_j3_multisite_request,
     run_stack_pipeline,
@@ -393,7 +394,7 @@ def run_m2_journeys(
     replay_guard: Optional[ReceiptReplayGuard] = None,
     on_challenge_ready: Optional[Callable[[Dict[str, str]], None]] = None,
 ) -> Dict[str, Any]:
-    """Run J3 (multi-site refused) and J4 (fault injection -> hot-swap reserve -> recovery)."""
+    """Run multi-site refusal, reserve recovery and the three v1.1 planning journeys."""
     t_wall_start = time.monotonic()
     challenge_doc, run_started_at = generate_fault_challenge(cluster_id=expected_cluster_id)
     run_id = challenge_doc["run_id"]
@@ -490,6 +491,7 @@ def run_m2_journeys(
         verifier=lambda res: bool(res and res.get("cutover_succeeded") is True),
     )
 
+    planning = run_planner_checks(stack_plan)
     wall_s = time.monotonic() - t_wall_start
     emulated_s = round(float(verified_receipt["observed_duration_seconds"]), 6) if verified_receipt else None
 
@@ -538,25 +540,30 @@ def run_m2_journeys(
                 "audit_evidence_class": audit_rec["evidence_class"],
                 "audit_event_hash": audit_rec["event_hash"],
             },
+            **planning,
         },
-        "all_passed": j3_passed and j4_passed,
+        "all_passed": j3_passed and j4_passed and all(
+            planning.get(journey, {}).get("passed") is True for journey in ("J8", "J9", "J10")
+        ),
     }
 
 
 def format_prometheus_metrics(report: Dict[str, Any]) -> str:
     """Emit Prometheus text-exposition metrics with strictly source-derived evidence_class labels."""
-    j3_ok = 1 if report["journeys"]["J3"]["passed"] else 0
-    j4_ok = 1 if report["journeys"]["J4"]["passed"] else 0
-    j3_ev = _escape_prom_label(str(report["journeys"]["J3"]["evidence_class"]))
-    j4_ev = _escape_prom_label(str(report["journeys"]["J4"]["evidence_class"]))
+    journey_metrics = []
+    for name, result in report["journeys"].items():
+        evidence = _escape_prom_label(str(result["evidence_class"]))
+        passed = int(result["passed"] is True)
+        journey_metrics.append(
+            f'coherent_cluster_journey_pass{{journey="{_escape_prom_label(name)}",evidence_class="{evidence}"}} {passed}'
+        )
     sim_rec_s = report["clocks"]["simulator_time_seconds"]
     wall_s = report["clocks"]["wall_clock_seconds"]
 
     lines = [
         "# HELP coherent_cluster_journey_pass 1 if journey passed, 0 otherwise",
         "# TYPE coherent_cluster_journey_pass gauge",
-        f'coherent_cluster_journey_pass{{journey="J3",evidence_class="{j3_ev}"}} {j3_ok}',
-        f'coherent_cluster_journey_pass{{journey="J4",evidence_class="{j4_ev}"}} {j4_ok}',
+        *journey_metrics,
         "# HELP coherent_cluster_simulated_recovery_seconds Simulated cluster hot-swap recovery horizon (always SIMULATED)",
         "# TYPE coherent_cluster_simulated_recovery_seconds gauge",
         f'coherent_cluster_simulated_recovery_seconds{{journey="J4",evidence_class="SIMULATED"}} {sim_rec_s}',
