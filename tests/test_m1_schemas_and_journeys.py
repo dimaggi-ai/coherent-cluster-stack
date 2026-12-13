@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import unittest
 
 from coherent_cluster_stack.contracts import (
     FabricQualificationError,
     ToolGuardGate,
+    check_evidence_policy,
+    check_physical_pool_limit,
     check_workload_fabric_requirements,
     validate_fabric_qualification_v1,
     validate_schemas_on_disk,
@@ -20,7 +23,17 @@ from coherent_cluster_stack.pipeline import (
     run_stack_pipeline,
 )
 from coherent_cluster_stack.planner import _island_qualifies_for_job, plan as stack_plan
-from scorecard.run import load_scenarios, score as run_scorecard
+from scorecard import evaluator
+from scorecard.run import MANIFEST, load_scenarios, score as run_scorecard, verify_manifest
+
+# Pin both authentic manifests, not the number of files found at runtime.
+# Values are the island/job pair counts in each public scenario.
+_V1 = {"J1": 4, "J2": 2, "J3": 4, "J4": 1, "J5": 3, "J6": 1, "J7": 1}
+_FROZEN = {
+    ("scorecard/v1", "027473e310998b47a09053922d814af72b6c6073a6e967368bd3f5a8a7073d2c"): _V1,
+    ("scorecard/v1.1", "5e45f7aba1f5a02368648b5c28a330f0b5a1e196aa09178711c6cd9b31bd296a"):
+        {**_V1, "J8": 24, "J9": 4, "J10": 4},
+}
 
 
 class TestM1SchemasAndJourneys(unittest.TestCase):
@@ -56,28 +69,65 @@ class TestM1SchemasAndJourneys(unittest.TestCase):
         self.assertEqual(report["outcome"], "refused")
         self.assertIn("Multi-site", report["refusal_reason"])
 
-    def test_f2_planner_passes_frozen_scorecard_journeys(self) -> None:
-        result = run_scorecard(stack_plan)
-        cand_journeys = {j["scenario"]: j for j in result["candidate"]["journeys"]}
-        self.assertTrue(cand_journeys["J1"]["journey_pass"], cand_journeys["J1"])
-        self.assertTrue(cand_journeys["J2"]["journey_pass"], cand_journeys["J2"])
-        self.assertEqual(result["journeys_passed"], 7)
-        self.assertTrue(result["passed"])
+    def _expected_pairs(self) -> dict[str, int]:
+        target = (evaluator.SCORECARD_VERSION, hashlib.sha256(MANIFEST.read_bytes()).hexdigest())
+        self.assertIn(target, _FROZEN, "unrecognised scorecard version or manifest")
+        self.assertEqual(verify_manifest(), [])
+        return _FROZEN[target]
 
-    def test_1f5_planner_and_contracts_agree_on_all_j1_j7_pairs(self) -> None:
-        """1-F5: planner and contracts share one canonical workload-qualification rule."""
-        for sc in load_scenarios():
+    def test_f2_planner_passes_frozen_scorecard_journeys(self) -> None:
+        expected = self._expected_pairs()
+        result = run_scorecard(stack_plan)
+        self.assertEqual(result["scorecard_version"], evaluator.SCORECARD_VERSION)
+        rows = result["candidate"]["journeys"]
+        self.assertCountEqual([row["scenario"] for row in rows], expected)
+        self.assertCountEqual([row["scenario"] for row in rows if row["journey_pass"] is True], expected)
+        self.assertEqual(result["journeys_total"], len(expected))
+        self.assertEqual(result["journeys_passed"], len(expected))
+        self.assertEqual(len(result["comparison"]), 6)
+        verdicts = [row["verdict"] for row in result["comparison"]]
+        self.assertEqual(result["wins"], verdicts.count("win"))
+        self.assertEqual(result["losses"], verdicts.count("loss"))
+        self.assertGreaterEqual(result["wins"], 4)
+        self.assertEqual(result["losses"], 0)
+        self.assertIs(result["passed"], True)
+
+    def test_1f5_planner_and_contracts_agree_on_all_public_pairs(self) -> None:
+        """Compare each gate independently before checking their conjunction."""
+        expected = self._expected_pairs()
+        views = [evaluator.public_view(sc) for sc in load_scenarios()]
+        self.assertCountEqual([sc["id"] for sc in views], expected)
+        for sc in views:
+            self.assertNotIn("ground_truth", sc)
+            self.assertEqual(len(sc["islands"]) * len(sc["jobs"]), expected[sc["id"]])
+            for key in ("islands", "jobs"):
+                ids = [item["id"] for item in sc[key]]
+                self.assertEqual(len(ids), len(set(ids)), f"duplicate {key} in {sc['id']}")
+            pools, policy, as_of = sc.get("physical_pools"), sc.get("evidence_policy"), sc.get("as_of")
             for isl in sc["islands"]:
-                fabric = {
-                    "scale_up_domain": isl["scale_up_domain"],
-                    "scale_out_gbps_per_accel": isl["scale_out_gbps_per_accel"],
-                    "oversubscription": isl["oversubscription"],
-                    "checkpoint_gbps_per_accel": isl.get("checkpoint_gbps_per_accel"),
-                }
+                # Pool membership concerns eligibility. Remaining shared capacity
+                # is a placement constraint checked by the journey itself.
+                pool_ok = True
+                if "physical_pool" in isl:
+                    name = isl["physical_pool"]
+                    limit = pools.get(name) if isinstance(pools, dict) and isinstance(name, str) else None
+                    pool_ok = type(limit) is int and 1 <= limit <= 10**15 and bool(name.strip())
+                receipt_ok = not policy or evaluator.receipt_problem(isl, sc) is None
+                fabric = {key: isl.get(key) for key in (
+                    "scale_up_domain", "scale_out_gbps_per_accel",
+                    "oversubscription", "checkpoint_gbps_per_accel",
+                )}
                 for job in sc["jobs"]:
-                    planner_ok = _island_qualifies_for_job(isl, job)
-                    contracts_ok, _ = check_workload_fabric_requirements(fabric, job)
-                    self.assertEqual(planner_ok, contracts_ok, f"Drift on {sc['id']} {isl['id']} / {job['id']}")
+                    with self.subTest(scenario=sc["id"], island=isl["id"], job=job["id"]):
+                        # The pinned evaluator sees the public fabric, never hidden outcomes.
+                        workload_ok = evaluator.qualifies(isl, job)
+                        self.assertIs(check_workload_fabric_requirements(fabric, job)[0], workload_ok)
+                        self.assertIs(check_physical_pool_limit(isl, pools)[0], pool_ok)
+                        self.assertIs(check_evidence_policy(isl, policy, as_of)[0], receipt_ok)
+                        actual = _island_qualifies_for_job(
+                            isl, job, evidence_policy=policy, scenario_as_of=as_of, physical_pools=pools,
+                        )
+                        self.assertIs(actual, pool_ok and receipt_ok and workload_ok)
 
     def test_1f6_planner_enforces_physical_pools_and_evidence_policy(self) -> None:
         """1-F6: proactive v1.1 readiness for J9 (physical_pools) and J10 (evidence_policy)."""
