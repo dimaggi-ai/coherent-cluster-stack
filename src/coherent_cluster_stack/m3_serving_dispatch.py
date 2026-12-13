@@ -9,6 +9,10 @@ Open-core boundary:
   the single ToolGuardGate in contracts.py.
 - Fabric qualification uses Contract v1 (validate_fabric_qualification_v1) with no silent drops
   and refuses future-dated fabric parameters.
+- Observation dates (5-F6): default `as_of` reads the UTC date from the clock at observation
+  across every backend `generate()` and J5 `dispatch_serving_spike()`. Model/datasheet
+  assumption dates remain separate from observation dates, and caller-supplied dates cannot
+  fabricate observation dates.
 """
 
 from __future__ import annotations
@@ -20,9 +24,10 @@ import json
 import math
 import time
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any, Optional, Protocol
+from typing import Any, Callable, Optional, Protocol
 
 from coherent_cluster_stack.contracts import (
     FabricQualificationError,
@@ -41,6 +46,56 @@ _VOCAB = (
 
 _MAX_COMPLETION_TOKENS = 256
 _MAX_HTTP_BODY_BYTES = 16_384
+
+# Model and datasheet assumption provenance dates (kept strictly separate from observation dates; 5-F6)
+_DEFAULT_FABRIC_DATASHEET_AS_OF = "2026-12-12"
+_DEFAULT_MODEL_ASSUMPTION_AS_OF = "2026-12-12"
+
+UtcClock = Callable[[], datetime.datetime]
+_REAL_DATETIME = datetime.datetime
+_REAL_UTC = datetime.timezone.utc
+
+
+def _utc_now() -> datetime.datetime:
+    """Read current UTC timestamp from the system clock at observation time."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _observe_utc_timestamp(clock: Optional[UtcClock] = None) -> datetime.datetime:
+    """Read and normalize a timezone-aware UTC datetime from `clock` or the default UTC clock."""
+    now = _utc_now() if clock is None else clock()
+    if not isinstance(now, _REAL_DATETIME):
+        raise TypeError(f"UTC clock must return a timezone-aware datetime.datetime (got {type(now).__name__})")
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("UTC clock must return a timezone-aware datetime.datetime")
+    return now.astimezone(_REAL_UTC)
+
+
+def _observation_time(clock: Optional[UtcClock], as_of: Optional[str] = None) -> datetime.datetime:
+    """An optional date is an assertion about the clock, never its replacement."""
+    now = _observe_utc_timestamp(clock)
+    if as_of is not None and (_parse_iso_date(as_of) is None or as_of != now.date().isoformat()):
+        raise ValueError("as_of must match the UTC observation date")
+    return now
+
+
+def _measurement_receipt(
+    source: str,
+    cluster_id: str,
+    observed: datetime.datetime,
+    tokens: int,
+    latency_ms: float,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "measurement-receipt/v1",
+        "source": source,
+        "as_of": observed.date().isoformat(),
+        "observed_at": observed.isoformat().replace("+00:00", "Z"),
+        "cluster_id": cluster_id,
+        "run_id": uuid.uuid4().hex,
+        "observed_tokens": tokens,
+        "observed_latency_ms": round(latency_ms, 3),
+    }
 
 
 @dataclass(frozen=True)
@@ -81,7 +136,10 @@ def _has_valid_receipt(receipt: Any, reference_date: str) -> bool:
 
 def _default_fabric_profile(island_id: str, multi_site: bool = False) -> dict[str, Any]:
     """Build a valid fabric-qualification/v1 profile (single coherent site or refused multi-site)."""
-    dated = {"source": "NVIDIA HGX H200 SXM / InfiniBand NDR public datasheet", "as_of": "2026-12-12"}
+    dated = {
+        "source": "NVIDIA HGX H200 SXM / InfiniBand NDR public datasheet",
+        "as_of": _DEFAULT_FABRIC_DATASHEET_AS_OF,
+    }
     return {
         "schema_version": "fabric-qualification/v1",
         "fabric_id": island_id,
@@ -129,7 +187,7 @@ class ServingBackend(Protocol):
 
     name: str
 
-    def generate(self, prompt: str, max_tokens: int, as_of: str = "2026-12-12") -> ServingSample:
+    def generate(self, prompt: str, max_tokens: int, as_of: Optional[str] = None) -> ServingSample:
         """Execute an inference call and return telemetry with honest evidence class and receipt."""
         ...
 
@@ -137,15 +195,24 @@ class ServingBackend(Protocol):
 class CpuRealTokenBackend:
     """Deterministic CPU-only token generator with real prefill + autoregressive decode loops.
 
-    Measures real per-token wall-clock TTFT, TPOT, and TPM and emits a dated measurement receipt.
+    Measures real per-token wall-clock TTFT, TPOT, and TPM and emits a dated measurement receipt
+    whose `as_of` is read from the UTC clock at observation time (5-F6).
     """
 
-    def __init__(self, hidden_dim: int = 48, seed: int = 42, cluster_id: str = "local-cpu-emulated") -> None:
+    def __init__(
+        self,
+        hidden_dim: int = 48,
+        seed: int = 42,
+        cluster_id: str = "local-cpu-emulated",
+        clock: Optional[UtcClock] = None,
+    ) -> None:
         self.name = "cpu-tiny-decode-v1"
         self.hidden_dim = hidden_dim
         self.seed = seed
+        if not isinstance(cluster_id, str) or not cluster_id.strip():
+            raise ValueError("cluster_id must be a nonempty string")
         self.cluster_id = cluster_id
-        self._seq = 0
+        self._clock = clock
         self._weights: list[list[float]] = []
         for idx, tok in enumerate(_VOCAB):
             row: list[float] = []
@@ -173,9 +240,11 @@ class CpuRealTokenBackend:
                 best_id = tok_id
         return best_id
 
-    def generate(self, prompt: str, max_tokens: int = 24, as_of: str = "2026-12-12") -> ServingSample:
+    def generate(self, prompt: str, max_tokens: int = 24, as_of: Optional[str] = None) -> ServingSample:
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0 or max_tokens > _MAX_COMPLETION_TOKENS:
             raise ValueError(f"max_tokens must be an integer in [1, {_MAX_COMPLETION_TOKENS}]")
+        if as_of is not None and _parse_iso_date(as_of) is None:
+            raise ValueError(f"as_of must be valid YYYY-MM-DD (got {as_of!r})")
         prompt_words = [w for w in prompt.strip().split() if w] or ["coherent"]
         t0 = time.perf_counter()
 
@@ -197,22 +266,20 @@ class CpuRealTokenBackend:
             state = self._step_vector(state, next_id)
 
         t_end = time.perf_counter()
+        observed_dt = _observation_time(self._clock, as_of)
+
         total_ms = max(0.001, (t_end - t0) * 1000.0)
         decode_ms = max(0.001, (t_end - t_first) * 1000.0)
         decode_steps = max(1, max_tokens - 1)
         tpot_ms = decode_ms / decode_steps
         tpm = (max_tokens / (total_ms / 1000.0)) * 60.0
 
-        self._seq += 1
-        receipt = {
-            "schema_version": "measurement-receipt/v1",
-            "source": f"{self.name} (Python perf_counter token loop)",
-            "as_of": as_of,
-            "cluster_id": self.cluster_id,
-            "run_id": f"{self.name}-seq-{self._seq}-{int(time.time())}",
-            "observed_tokens": max_tokens,
-            "observed_latency_ms": round(total_ms, 3),
-        }
+        # An injected clock is a reproducible fixture, never a live observation.
+        receipt = None
+        if self._clock is None:
+            receipt = _measurement_receipt(
+                f"{self.name} (Python perf_counter token loop)", self.cluster_id, observed_dt, max_tokens, total_ms
+            )
 
         return ServingSample(
             backend_name=self.name,
@@ -223,8 +290,8 @@ class CpuRealTokenBackend:
             total_latency_ms=round(total_ms, 3),
             tokens_per_minute=round(tpm, 2),
             generated_text=" ".join(generated),
-            evidence_class="EMULATED-MEASURED",
-            as_of=as_of,
+            evidence_class="EMULATED-MEASURED" if receipt else "SIMULATED",
+            as_of=observed_dt.date().isoformat(),
             receipt=receipt,
         )
 
@@ -234,18 +301,30 @@ class OpenAICompatibleHttpBackend:
 
     5-F3 & AS-5-2: Never fabricates TTFT/TPOT from fixed latency ratios or falls back to
     max_tokens when response usage is absent. Only reports genuinely observed fields.
+    5-F6: Reads UTC observation date from the clock at observation time and rejects
+    caller-supplied dates that do not match the observed UTC date.
     """
 
-    def __init__(self, base_url: str, model: str = "tiny-cpu", cluster_id: str = "http-serving-backend") -> None:
+    def __init__(
+        self,
+        base_url: str,
+        model: str = "tiny-cpu",
+        cluster_id: str = "http-serving-backend",
+        clock: Optional[UtcClock] = None,
+    ) -> None:
         self.name = f"openai-http:{model}"
         self.base_url = base_url.rstrip("/")
         self.model = model
+        if not isinstance(cluster_id, str) or not cluster_id.strip():
+            raise ValueError("cluster_id must be a nonempty string")
         self.cluster_id = cluster_id
-        self._seq = 0
+        self._clock = clock
 
-    def generate(self, prompt: str, max_tokens: int = 24, as_of: str = "2026-12-12") -> ServingSample:
+    def generate(self, prompt: str, max_tokens: int = 24, as_of: Optional[str] = None) -> ServingSample:
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0 or max_tokens > _MAX_COMPLETION_TOKENS:
             raise ValueError(f"max_tokens must be an integer in [1, {_MAX_COMPLETION_TOKENS}]")
+        started = _observation_time(self._clock, as_of)  # Refuse a false assertion before sending.
+
         payload = json.dumps({
             "model": self.model,
             "prompt": prompt,
@@ -262,15 +341,22 @@ class OpenAICompatibleHttpBackend:
         with urllib.request.urlopen(req, timeout=15) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         total_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
+        observed_dt = _observation_time(self._clock, as_of)  # Completion may fall on a new UTC day.
+        observed_as_of = observed_dt.date().isoformat()
 
-        text = str(body.get("choices", [{}])[0].get("text", ""))
+        if not isinstance(body, dict):
+            raise ValueError("completion response must be an object")
+        choices = body.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        output = choice.get("text") if isinstance(choice, dict) else None
+        text = output if isinstance(output, str) else ""
         usage = body.get("usage")
         observed_out = (
             usage.get("completion_tokens")
             if isinstance(usage, dict)
             and isinstance(usage.get("completion_tokens"), int)
             and not isinstance(usage.get("completion_tokens"), bool)
-            and usage.get("completion_tokens") > 0
+            and 0 < usage.get("completion_tokens") <= max_tokens
             else None
         )
         observed_prompt = (
@@ -283,44 +369,48 @@ class OpenAICompatibleHttpBackend:
         )
 
         # Non-streaming HTTP does NOT observe TTFT or TPOT; only adopt server-reported observed telemetry
-        # if accompanied by a valid receipt, otherwise keep None (never invent 25%/75% ratios!).
+        # if accompanied by a valid receipt relative to the observed UTC date, otherwise keep None.
         telem = body.get("telemetry") if isinstance(body.get("telemetry"), dict) else {}
-        telem_receipt = telem.get("receipt") if _has_valid_receipt(telem.get("receipt"), as_of) else None
+        # Plain OpenAI usage supports a client-side rate only. If a server declares
+        # provenance, a simulation or missing/inconsistent proof cannot be promoted.
+        telem_receipt = telem.get("receipt")
+        server_observed = (
+            bool(text)
+            and observed_out is not None
+            and telem.get("evidence_class") in ("EMULATED-MEASURED", "MEASURED")
+            and body.get("evidence_class", telem["evidence_class"]) == telem["evidence_class"]
+            and _has_valid_receipt(telem_receipt, observed_as_of)
+            and started.date().isoformat() <= telem_receipt["as_of"] == telem.get("as_of")
+            and type(telem_receipt.get("observed_tokens")) is int
+            and telem_receipt["observed_tokens"] == observed_out
+        )
         obs_ttft = (
             float(telem["ttft_ms"])
-            if telem_receipt is not None
+            if server_observed
             and isinstance(telem.get("ttft_ms"), (int, float))
             and not isinstance(telem.get("ttft_ms"), bool)
-            and math.isfinite(telem["ttft_ms"])
+            and 0 < telem["ttft_ms"] < math.inf
             else None
         )
         obs_tpot = (
             float(telem["tpot_ms"])
-            if telem_receipt is not None
+            if server_observed
             and isinstance(telem.get("tpot_ms"), (int, float))
             and not isinstance(telem.get("tpot_ms"), bool)
-            and math.isfinite(telem["tpot_ms"])
+            and 0 < telem["tpot_ms"] < math.inf
             else None
         )
 
+        receipt = None
+        tpm = None
         if observed_out is not None:
             tpm = round((observed_out / (total_ms / 1000.0)) * 60.0, 2)
-            self._seq += 1
-            receipt = {
-                "schema_version": "measurement-receipt/v1",
-                "source": f"{self.name} ({self.base_url}/v1/completions)",
-                "as_of": as_of,
-                "cluster_id": self.cluster_id,
-                "run_id": f"http-seq-{self._seq}-{int(time.time())}",
-                "observed_tokens": observed_out,
-                "observed_latency_ms": round(total_ms, 3),
-            }
-            ev_class = "EMULATED-MEASURED"
-        else:
-            # Missing usage block: cannot measure token rate — stay honest (None, SIMULATED, no receipt)
-            tpm = None
-            receipt = None
-            ev_class = "SIMULATED"
+            plain_usage = "telemetry" not in body and "evidence_class" not in body
+            if self._clock is None and text and (plain_usage or server_observed):
+                receipt = _measurement_receipt(
+                    f"{self.name} (HTTP completion usage and client perf_counter)",
+                    self.cluster_id, observed_dt, observed_out, total_ms,
+                )
 
         return ServingSample(
             backend_name=self.name,
@@ -331,14 +421,35 @@ class OpenAICompatibleHttpBackend:
             total_latency_ms=round(total_ms, 3),
             tokens_per_minute=tpm,
             generated_text=text,
-            evidence_class=ev_class,
-            as_of=as_of,
+            evidence_class="EMULATED-MEASURED" if receipt else "SIMULATED",
+            as_of=observed_as_of,
             receipt=receipt,
         )
 
 
+def _observed_sample(backend: ServingBackend, sample: ServingSample, as_of: str) -> bool:
+    """Only the in-tree probes have a known path from token counts and timers to a receipt."""
+    receipt = sample.receipt
+    return (
+        type(backend) in (CpuRealTokenBackend, OpenAICompatibleHttpBackend)
+        and getattr(backend.generate, "__func__", None) is type(backend).generate
+        and sample.evidence_class == "EMULATED-MEASURED"
+        and isinstance(receipt, dict)
+        and _has_valid_receipt(receipt, as_of)
+        and sample.as_of == receipt["as_of"]
+        and sample.output_tokens == receipt.get("observed_tokens")
+        and sample.total_latency_ms == receipt.get("observed_latency_ms")
+        and sample.tokens_per_minute is not None
+        and sample.tokens_per_minute > 0
+    )
+
+
 def _default_j5_islands() -> list[dict[str, Any]]:
-    """Build J5 serving fleet: 2 qualified coherent islands + 1 unqualified multi-site pool."""
+    """Build J5 serving fleet: 2 qualified coherent islands + 1 unqualified multi-site pool.
+
+    Model throughput assumptions and fabric datasheet dates are explicitly dated separately
+    from runtime observation clocks (5-F6).
+    """
     return [
         {
             "island_id": "isl-serve-us-east-a",
@@ -346,6 +457,7 @@ def _default_j5_islands() -> list[dict[str, Any]]:
             "accelerators": 64,
             "usd_per_accel_hour": 2.95,
             "sim_tokens_per_min_per_accel": 4200.0,  # ASSUMPTION (dated 2026-12-12, 70B FP8 decode)
+            "assumptions_as_of": _DEFAULT_MODEL_ASSUMPTION_AS_OF,
             "base_ttft_ms": 62.0,
             "base_tpot_ms": 14.5,
             "fabric_profile": _default_fabric_profile("isl-serve-us-east-a", multi_site=False),
@@ -356,6 +468,7 @@ def _default_j5_islands() -> list[dict[str, Any]]:
             "accelerators": 64,
             "usd_per_accel_hour": 3.25,
             "sim_tokens_per_min_per_accel": 3900.0,  # ASSUMPTION (dated 2026-12-12, 70B FP8 decode)
+            "assumptions_as_of": _DEFAULT_MODEL_ASSUMPTION_AS_OF,
             "base_ttft_ms": 74.0,
             "base_tpot_ms": 16.0,
             "fabric_profile": _default_fabric_profile("isl-serve-us-west-b", multi_site=False),
@@ -366,6 +479,7 @@ def _default_j5_islands() -> list[dict[str, Any]]:
             "accelerators": 256,
             "usd_per_accel_hour": 1.85,  # Cheaper headline price, but NOT a coherent fabric
             "sim_tokens_per_min_per_accel": 4500.0,
+            "assumptions_as_of": _DEFAULT_MODEL_ASSUMPTION_AS_OF,
             "base_ttft_ms": 55.0,
             "base_tpot_ms": 13.0,
             "fabric_profile": _default_fabric_profile("isl-unqualified-multisite-c", multi_site=True),
@@ -381,38 +495,48 @@ def dispatch_serving_spike(
     max_oversubscription: float = 2.0,
     islands: list[dict[str, Any]] | None = None,
     backend: ServingBackend | None = None,
-    as_of: str = "2026-12-12",
+    as_of: Optional[str] = None,
     gate: Optional[ToolGuardGate] = None,
+    clock: Optional[UtcClock] = None,
 ) -> dict[str, Any]:
     """Run J5: guarded demand spike -> Contract v1 fabric gate -> SLO-aware dispatch.
 
     - Preserves backend evidence class & receipt without ever upgrading (5-F2 / AS-5-1).
     - Enforces Contract v1 workload requirements including tensor_parallel & max_oversubscription (5-F1).
-    - Refuses future-dated fabric provenance relative to `as_of` (5-F5).
+    - Refuses future-dated fabric provenance relative to evaluation `as_of` (5-F5).
     - Runs behind ToolGuardGate with fail-closed validation and audit trail (5-F4).
+    - Reads default `as_of` from the UTC clock at observation, keeps model/assumption dates
+      separate from observation dates, and prevents caller-supplied dates from fabricating
+      observation dates or advancing past the UTC clock (5-F6).
     """
     t0 = time.perf_counter()
+    if as_of is not None:
+        if _parse_iso_date(as_of) is None or as_of > _observe_utc_timestamp(clock).date().isoformat():
+            raise ValueError("as_of must be a valid, non-future YYYY-MM-DD evaluation date")
+
     tg = gate or ToolGuardGate()
-    active_backend = backend or CpuRealTokenBackend()
+    active_backend = backend if backend is not None else CpuRealTokenBackend(clock=clock)
     candidates = islands if islands is not None else _default_j5_islands()
 
-    # 1. Live serving readiness probe (preserve source evidence class & receipt; never upgrade!)
+    # 1. Each probe observes its own clock. Do not pass the fabric evaluation date.
     live_probes: list[ServingSample] = []
     for req_idx in range(4):
         sample = active_backend.generate(
             prompt=f"coherent cluster dispatch spike request {req_idx} route healthy island",
             max_tokens=24,
-            as_of=as_of,
         )
         live_probes.append(sample)
 
-    # Evidence promotion guard (5-F2 / AS-5-1): only EMULATED-MEASURED if ALL probes are
-    # EMULATED-MEASURED AND carry valid dated receipts; otherwise conservatively SIMULATED.
-    all_measured_with_receipt = all(
-        s.evidence_class == "EMULATED-MEASURED"
-        and _has_valid_receipt(s.receipt, as_of)
-        and s.tokens_per_minute is not None
-        for s in live_probes
+    # The evaluation date controls fabric qualification only. Validate receipts
+    # against the UTC clock after all calls, including a batch spanning midnight.
+    observed_at = _observe_utc_timestamp(clock)
+    observed_as_of = observed_at.date().isoformat()
+    eval_as_of = observed_as_of if as_of is None else as_of
+    probe_receipts = [s.receipt for s in live_probes if s.receipt is not None]
+    all_measured_with_receipt = (
+        clock is None
+        and all(_observed_sample(active_backend, s, observed_as_of) for s in live_probes)
+        and len({r["run_id"] for r in probe_receipts}) == len(live_probes)
     )
     live_ev_class = "EMULATED-MEASURED" if all_measured_with_receipt else "SIMULATED"
     valid_tpms = [s.tokens_per_minute for s in live_probes if s.tokens_per_minute is not None]
@@ -421,10 +545,14 @@ def dispatch_serving_spike(
     measured_ttft_ms = round(max(valid_ttfts), 3) if valid_ttfts else None
     valid_tpots = [s.tpot_ms for s in live_probes if s.tpot_ms is not None]
     measured_tpot_ms = round(max(valid_tpots), 3) if valid_tpots else None
-    probe_receipts = [s.receipt for s in live_probes if s.receipt is not None]
+    # Fail closed if even one probe is missing evidence or the run is a fixture.
+    backend_ready = all_measured_with_receipt
 
-    # Backend readiness gate: dispatch requires a healthy positive-throughput serving probe
-    backend_ready = measured_tpm is not None and measured_tpm > 0.0
+    # Separate model/island assumption provenance dates from runtime observation dates (5-F6)
+    assumption_dates = sorted({
+        isl["assumptions_as_of"] for isl in candidates if _parse_iso_date(isl.get("assumptions_as_of"))
+    })
+    model_assumptions_as_of = assumption_dates[0] if len(assumption_dates) == 1 else assumption_dates or None
 
     # 2. Contract v1 workload requirements (NO requires_checkpoint_storage key — decision step 3)
     workload_req: dict[str, Any] = {
@@ -444,7 +572,7 @@ def dispatch_serving_spike(
                     isl.get("fabric_profile"),
                     requested_accelerators=isl["accelerators"],
                     workload_requirements=workload_req,
-                    reference_date=as_of,
+                    reference_date=eval_as_of,
                 )
             except FabricQualificationError as exc:
                 refused.append({
@@ -474,7 +602,7 @@ def dispatch_serving_spike(
             })
 
         qualified.sort(key=lambda x: (x["usd_per_million_tokens"], x["base_tpot_ms"]))
-        remaining_tpm = float(spike_tpm_demand) if backend_ready else float(spike_tpm_demand)
+        remaining_tpm = float(spike_tpm_demand)
         routes: list[dict[str, Any]] = []
 
         if backend_ready:
@@ -505,6 +633,7 @@ def dispatch_serving_spike(
         return {
             "evidence_class": "SIMULATED",
             "dispatch_throughput_source": "SIMULATED_ISLAND_ASSUMPTIONS",
+            "model_assumptions_as_of": model_assumptions_as_of,
             "backend_ready": backend_ready,
             "spike_tpm_demand": spike_tpm_demand,
             "served_tpm": served_tpm,
@@ -540,6 +669,8 @@ def dispatch_serving_spike(
 
     disp = disp_result or {
         "evidence_class": "SIMULATED",
+        "dispatch_throughput_source": "SIMULATED_ISLAND_ASSUMPTIONS",
+        "model_assumptions_as_of": model_assumptions_as_of,
         "backend_ready": backend_ready,
         "spike_tpm_demand": spike_tpm_demand,
         "served_tpm": 0.0,
@@ -562,7 +693,9 @@ def dispatch_serving_spike(
     return {
         "schema": "m3-serving-dispatch/v1",
         "journey": "J5",
-        "as_of": as_of,
+        "as_of": eval_as_of,
+        "observed_as_of": observed_as_of,
+        "observed_at": observed_at.isoformat().replace("+00:00", "Z"),
         "clocks": clocks.to_dict(),
         "tool_guard": {
             "decision": tg_decision,
@@ -572,9 +705,11 @@ def dispatch_serving_spike(
         "live_cpu_serving": {
             "backend": active_backend.name,
             "evidence_class": live_ev_class,
+            "observed_as_of": live_probes[-1].as_of if all_measured_with_receipt else None,
             "role": "readiness_and_local_cpu_benchmark",
             "probes": len(live_probes),
-            "measured_tokens_per_minute": measured_tpm,
+            "probe_tokens_per_minute": measured_tpm,
+            "measured_tokens_per_minute": measured_tpm if all_measured_with_receipt else None,
             "pmax_ttft_ms": measured_ttft_ms,
             "pmax_tpot_ms": measured_tpot_ms,
             "sample_text": live_probes[0].generated_text,
@@ -591,13 +726,14 @@ def render_m3_prometheus_metrics(report: dict[str, Any]) -> str:
     disp = report["dispatch"]
     live_ev = live["evidence_class"]
     disp_ev = disp["evidence_class"]
+    rate = live.get("probe_tokens_per_minute", live.get("measured_tokens_per_minute"))
     lines = [
         "# HELP coherent_stack_serving_cpu_tpm CPU serving probe tokens per minute (source-derived evidence_class)",
         "# TYPE coherent_stack_serving_cpu_tpm gauge",
-        f'coherent_stack_serving_cpu_tpm{{backend="{live["backend"]}",evidence_class="{live_ev}"}} {live["measured_tokens_per_minute"] or 0.0}',
+        f'coherent_stack_serving_cpu_tpm{{backend="{live["backend"]}",evidence_class="{live_ev}"}} {rate if rate is not None else "NaN"}',
         "# HELP coherent_stack_serving_cpu_ttft_ms CPU serving probe max TTFT in ms (source-derived evidence_class)",
         "# TYPE coherent_stack_serving_cpu_ttft_ms gauge",
-        f'coherent_stack_serving_cpu_ttft_ms{{backend="{live["backend"]}",evidence_class="{live_ev}"}} {live["pmax_ttft_ms"] or 0.0}',
+        f'coherent_stack_serving_cpu_ttft_ms{{backend="{live["backend"]}",evidence_class="{live_ev}"}} {live["pmax_ttft_ms"] if live["pmax_ttft_ms"] is not None else "NaN"}',
         "# HELP coherent_stack_dispatch_served_tpm Routed spike tokens per minute (source-derived evidence_class)",
         "# TYPE coherent_stack_dispatch_served_tpm gauge",
         f'coherent_stack_dispatch_served_tpm{{journey="J5",evidence_class="{disp_ev}"}} {disp["served_tpm"]}',
@@ -611,6 +747,73 @@ def render_m3_prometheus_metrics(report: dict[str, Any]) -> str:
             f'coherent_stack_dispatch_island_tpm{{island="{route["island_id"]}",evidence_class="{r_ev}"}} {route["assigned_tpm"]}'
         )
     return "\n".join(lines) + "\n"
+
+
+def _handle_completions_post(
+    raw_body: bytes,
+    backend: ServingBackend,
+    gate: ToolGuardGate,
+) -> tuple[int, dict[str, Any]]:
+    """Process POST /v1/completions behind ToolGuardGate without letting callers fabricate `as_of`."""
+    try:
+        req = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return (400, {"error": "invalid_json"})
+    if not isinstance(req, dict):
+        return (400, {"error": "json_body_must_be_object"})
+    if "as_of" in req and req["as_of"] is not None:
+        return (400, {"error": "caller_as_of_not_allowed"})
+
+    prompt = str(req.get("prompt", "coherent cluster"))
+    max_tokens = req.get("max_tokens", 16)
+
+    # 5-F4: Route POST /v1/completions through ToolGuardGate (enforces bounded max_tokens [1, 256])
+    decision, result, rec = gate.execute_guarded(
+        action_id=f"http-completion-{len(gate.audit_trail) + 1}",
+        tool_name="serve_completion",
+        proposed_params={"max_tokens": max_tokens},
+        executor=lambda p: backend.generate(prompt=prompt, max_tokens=p["max_tokens"]),
+        evidence_class="SIMULATED",  # Authorisation alone provides no measurement.
+    )
+    if decision != "allow" or result is None:
+        return (
+            400,
+            {
+                "error": "tool_guard_refused",
+                "reason": rec["reason"],
+                "audit_event_hash": rec["event_hash"],
+            },
+        )
+
+    sample: ServingSample = result
+    observed = _observed_sample(backend, sample, _observe_utc_timestamp().date().isoformat())
+    return (
+        200,
+        {
+            "id": "cmpl-ccs-cpu-1",
+            "object": "text_completion",
+            "model": sample.backend_name,
+            "choices": [{"index": 0, "text": sample.generated_text, "finish_reason": "length"}],
+            "usage": {
+                "prompt_tokens": sample.prompt_tokens,
+                "completion_tokens": sample.output_tokens,
+                "total_tokens": (
+                    (sample.prompt_tokens or 0) + sample.output_tokens
+                    if sample.output_tokens is not None
+                    else None
+                ),
+            },
+            "telemetry": {
+                "tokens_per_minute": sample.tokens_per_minute,
+                "ttft_ms": sample.ttft_ms,
+                "tpot_ms": sample.tpot_ms,
+                "evidence_class": "EMULATED-MEASURED" if observed else "SIMULATED",
+                "as_of": sample.as_of,
+                "receipt": sample.receipt if observed else None,
+                "audit_event_hash": rec["event_hash"],
+            },
+        },
+    )
 
 
 def serve_m3_http(
@@ -666,64 +869,8 @@ def serve_m3_http(
                 return
 
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                req = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._send_json(400, {"error": "invalid_json"})
-                return
-            if not isinstance(req, dict):
-                self._send_json(400, {"error": "json_body_must_be_object"})
-                return
-
-            prompt = str(req.get("prompt", "coherent cluster"))
-            max_tokens = req.get("max_tokens", 16)
-
-            # 5-F4: Route POST /v1/completions through ToolGuardGate (enforces bounded max_tokens [1, 256])
-            decision, result, rec = tg.execute_guarded(
-                action_id=f"http-completion-{len(tg.audit_trail) + 1}",
-                tool_name="serve_completion",
-                proposed_params={"max_tokens": max_tokens},
-                executor=lambda p: backend.generate(prompt=prompt, max_tokens=p["max_tokens"]),
-                evidence_class="EMULATED-MEASURED",
-            )
-            if decision != "allow" or result is None:
-                self._send_json(
-                    400,
-                    {
-                        "error": "tool_guard_refused",
-                        "reason": rec["reason"],
-                        "audit_event_hash": rec["event_hash"],
-                    },
-                )
-                return
-
-            sample: ServingSample = result
-            self._send_json(
-                200,
-                {
-                    "id": "cmpl-ccs-cpu-1",
-                    "object": "text_completion",
-                    "model": sample.backend_name,
-                    "choices": [{"index": 0, "text": sample.generated_text, "finish_reason": "length"}],
-                    "usage": {
-                        "prompt_tokens": sample.prompt_tokens,
-                        "completion_tokens": sample.output_tokens,
-                        "total_tokens": (
-                            (sample.prompt_tokens or 0) + sample.output_tokens
-                            if sample.output_tokens is not None
-                            else None
-                        ),
-                    },
-                    "telemetry": {
-                        "tokens_per_minute": sample.tokens_per_minute,
-                        "ttft_ms": sample.ttft_ms,
-                        "tpot_ms": sample.tpot_ms,
-                        "evidence_class": sample.evidence_class,
-                        "receipt": sample.receipt,
-                        "audit_event_hash": rec["event_hash"],
-                    },
-                },
-            )
+            code, body = _handle_completions_post(raw, backend=backend, gate=tg)
+            self._send_json(code, body)
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
