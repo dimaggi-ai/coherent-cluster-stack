@@ -50,17 +50,6 @@ services:
       - m2-telemetry:/run/m2-telemetry
     command: ["sh", "/scripts/frr_j4_fault.sh"]
 
-  m3-serving:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-    container_name: ccs-m3-serving
-    ports:
-      - "9401:9401"
-    depends_on:
-      - coherent-stack
-    command: ["python3", "-m", "coherent_cluster_stack.m3_serving_dispatch", "--mode", "docker", "--port", "9401", "--serve-seconds", "25"]
-
   prometheus:
     image: prom/prometheus:v3.17.0
     container_name: ccs-prometheus
@@ -71,6 +60,17 @@ services:
     depends_on:
       - coherent-stack
       - m3-serving
+
+  m3-serving:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: ccs-m3-serving
+    ports:
+      - "9401:9401"
+    depends_on:
+      - coherent-stack
+    command: ["python3", "-m", "coherent_cluster_stack.m3_serving_dispatch", "--mode", "docker", "--port", "9401", "--serve-seconds", "25"]
 
 volumes:
   m2-challenge:
