@@ -6,7 +6,7 @@ Implements:
   and comparison-correctness pass check (never encoding which side must win).
 - J7: Full 6-step agentic loop (observe -> propose -> validate -> authorised-execute ->
   verify-effect -> reconcile) behind the SINGLE shared ToolGuardGate in contracts.py
-  (no duplicate firewall class), with authenticated HumanApprovalToken enforcement,
+  with a SIMULATED pending escalation and no claim of human consent,
   real stateful simulated effector + independent state verification, and SHA-256 audit chain.
 
 Evidence class: SIMULATED / ASSUMPTION with dated provenance on all parameters.
@@ -22,7 +22,6 @@ from typing import Any, Optional
 
 from coherent_cluster_stack.contracts import (
     FabricQualificationError,
-    HumanApprovalToken,
     ToolGuardGate,
     validate_fabric_qualification_v1,
 )
@@ -260,8 +259,7 @@ def run_tool_guard_agentic_loop(
 
     Demonstrates:
     1. Forbidden action (`bypass_fabric_gate`) -> permanently refused, cannot be approved even by a human.
-    2. High-impact non-forbidden action (`reclaim_idle_sandbox`, $60k) -> escalated; bare-string & self-approval
-       blocked; authenticated HumanApprovalToken from dimaggi-cto approves it.
+    2. A high-impact action stays pending external review. This simulation has no signer.
     3. Bounded safe action (`reclaim_idle_sandbox`, $4.2k) -> authorised -> real stateful mutation on
        SimulatedSandboxCluster -> independent before/after snapshot verification -> reconciled (SIMULATED).
     """
@@ -282,12 +280,11 @@ def run_tool_guard_agentic_loop(
 
     forbidden_approval_blocked = False
     try:
-        tok = tg.issue_approval_token("dimaggi-cto", "dimaggi-cto", "prop-j7-unsafe-1")
-        tg.approve_escalated("prop-j7-unsafe-1", tok)
+        tg.approve_escalated("prop-j7-unsafe-1", None)
     except PermissionError:
         forbidden_approval_blocked = True
 
-    # 2. High-impact legitimate action -> escalated -> bare string blocked -> authenticated token succeeds
+    # 2. A name cannot authorize an action. Leave the escalation pending.
     escalated_decision = tg.submit_proposal(
         proposal_id="prop-j7-escalated-2",
         agent_id="reclamation-broker-agent",
@@ -304,8 +301,12 @@ def run_tool_guard_agentic_loop(
     except PermissionError:
         bare_string_blocked = True
 
-    cto_token: HumanApprovalToken = tg.issue_approval_token("dimaggi-cto", "dimaggi-cto", "prop-j7-escalated-2")
-    human_approved = tg.approve_escalated("prop-j7-escalated-2", cto_token)
+    approval_step = {
+        "proposal_id": escalated_decision["proposal_id"],
+        "evidence_class": "SIMULATED",
+        "status": "pending_external_approval" if escalated_decision["status"] == "escalated"
+                  else "unexpected_policy_result",
+    }
 
     # 3. Bounded safe action -> observe before -> authorised-execute -> independent verify-effect -> reconcile (6-F2)
     before_state = sim_cluster.snapshot()
@@ -319,18 +320,23 @@ def run_tool_guard_agentic_loop(
         evidence_class="SIMULATED",
     )
 
-    exec_decision, exec_res, exec_audit = tg.execute_guarded(
-        action_id="prop-j7-safe-3-exec",
-        tool_name="reclaim_idle_sandbox",
-        proposed_params={"reclaim_accelerators": 4},
-        executor=sim_cluster.reclaim_idle,
-        evidence_class="SIMULATED",
-        verifier=lambda res: (
-            isinstance(res, dict)
-            and res.get("ok") is True
-            and (before_state["idle_accelerators"] - sim_cluster.snapshot()["idle_accelerators"]) == 4
-        ),
-    )
+    if safe_decision["status"] == "authorised":
+        exec_decision, _, exec_audit = tg.execute_guarded(
+            action_id="prop-j7-safe-3-exec",
+            tool_name="reclaim_idle_sandbox",
+            proposed_params={"target_island": sim_cluster.island_id, "reclaim_accelerators": 4},
+            executor=sim_cluster.reclaim_idle,
+            evidence_class="SIMULATED",
+            verifier=lambda res: (
+                isinstance(res, dict)
+                and res.get("ok") is True
+                and (before_state["idle_accelerators"] - sim_cluster.snapshot()["idle_accelerators"]) == 4
+            ),
+        )
+    else:
+        # A stricter injected policy must also stop the simulated effect.
+        exec_decision = "escalate" if safe_decision["status"] == "escalated" else "deny"
+        exec_audit = tg.audit_trail[-1]
     after_state = sim_cluster.snapshot()
     observed_delta = before_state["idle_accelerators"] - after_state["idle_accelerators"]
     reconciled = exec_decision == "allow" and observed_delta == 4
@@ -366,7 +372,8 @@ def run_tool_guard_agentic_loop(
         "forbidden_approval_blocked": forbidden_approval_blocked,
         "escalated_proposal_decision": escalated_decision,
         "bare_string_approval_blocked": bare_string_blocked,
-        "human_approved_decision": human_approved,
+        "human_approved_decision": None,
+        "approval_step": approval_step,
         "safe_proposal_decision": safe_decision,
         "verify_effect": verify_effect,
         "audit_chain_length": len(tg.audit_trail),
@@ -376,7 +383,7 @@ def run_tool_guard_agentic_loop(
             and forbidden_approval_blocked is True
             and escalated_decision["status"] == "escalated"
             and bare_string_blocked is True
-            and human_approved["status"] == "human_approved"
+            and approval_step["status"] == "pending_external_approval"
             and safe_decision["status"] == "authorised"
             and reconciled is True
             and chain_ok is True

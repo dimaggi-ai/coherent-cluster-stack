@@ -1,4 +1,4 @@
-"""Unit tests for M4 Lease-vs-Own Power/Cooling (J6) & Tool Guard Loop (J7): 6-F1..6-F6 & AS-6-2."""
+"""Unit tests for M4 Lease-vs-Own Power/Cooling (J6) & Tool Guard Loop (J7): 6-F1..6-F7 & AS-6-2."""
 
 from __future__ import annotations
 
@@ -77,12 +77,14 @@ class TestM4LeasePowerToolGuard(unittest.TestCase):
         """6-F1 regression: approve_escalated refuses forbidden actions, NaN refusals, unknown IDs, bare strings, forged tokens."""
         tg = ToolGuardGate()
 
-        # 1. Forbidden action is permanently refused; even a genuine CTO token cannot approve it
+        # 1. A forbidden proposal cannot have signable approval bytes.
         d_forb = tg.submit_proposal(
             "p-forb", "agent-a", "bypass_fabric_gate", {}, 100.0, "rollback"
         )
         self.assertEqual(d_forb["status"], "refused")
-        tok_forb = tg.issue_approval_token("dimaggi-cto", "dimaggi-cto", "p-forb")
+        with self.assertRaises(PermissionError):
+            tg.approval_payload("p-forb", "dimaggi-cto", "dimaggi-cto", 4102444800)
+        tok_forb = HumanApprovalToken("dimaggi-cto", "dimaggi-cto", "p-forb", "invalid", 4102444800)
         with self.assertRaises(PermissionError):
             tg.approve_escalated("p-forb", tok_forb)
 
@@ -91,16 +93,20 @@ class TestM4LeasePowerToolGuard(unittest.TestCase):
             "p-nan", "agent-a", "reclaim_idle_sandbox", {}, math.nan, "rollback"
         )
         self.assertEqual(d_nan["status"], "refused")
-        tok_nan = tg.issue_approval_token("dimaggi-cto", "dimaggi-cto", "p-nan")
+        with self.assertRaises(PermissionError):
+            tg.approval_payload("p-nan", "dimaggi-cto", "dimaggi-cto", 4102444800)
+        tok_nan = HumanApprovalToken("dimaggi-cto", "dimaggi-cto", "p-nan", "invalid", 4102444800)
         with self.assertRaises(PermissionError):
             tg.approve_escalated("p-nan", tok_nan)
 
         # 3. Unknown proposal ID cannot be approved
-        tok_unk = tg.issue_approval_token("dimaggi-cto", "dimaggi-cto", "never-submitted")
+        with self.assertRaises(PermissionError):
+            tg.approval_payload("never-submitted", "dimaggi-cto", "dimaggi-cto", 4102444800)
+        tok_unk = HumanApprovalToken("dimaggi-cto", "dimaggi-cto", "never-submitted", "invalid", 4102444800)
         with self.assertRaises(PermissionError):
             tg.approve_escalated("never-submitted", tok_unk)
 
-        # 4. Escalated proposal rejects bare string, forged token, and agent self-approval
+        # 4. An escalated proposal rejects a bare string and an unverified token.
         d_esc = tg.submit_proposal(
             "p-esc", "agent-a", "reclaim_idle_sandbox", {}, 80_000.0, "rollback"
         )
@@ -111,10 +117,8 @@ class TestM4LeasePowerToolGuard(unittest.TestCase):
         with self.assertRaises(PermissionError):
             tg.approve_escalated("p-esc", forged)
 
-        # 5. Legitimate authenticated token from authorized human role succeeds
-        valid_tok = tg.issue_approval_token("dimaggi-cto", "dimaggi-cto", "p-esc")
-        approved = tg.approve_escalated("p-esc", valid_tok)
-        self.assertEqual(approved["status"], "human_approved")
+        # The positive path uses the separate test process in test_m4_approval.py.
+        self.assertNotIn("human_approve", [row["event"] for row in tg.audit_trail])
         self.assertTrue(tg.verify_audit_chain())
 
     def test_6f2_and_as62_j7_observes_real_state_transition_and_escalates_noop(self) -> None:
