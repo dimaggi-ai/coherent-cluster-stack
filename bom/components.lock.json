@@ -1,0 +1,24 @@
+{
+  "schema_version": "bom/v1",
+  "as_of": "2026-12-11",
+  "note": "Integration hub dependency pins. Component fixes belong in their own home repositories.",
+  "public_components": [
+    {"name": "ledgerline", "repo": "https://github.com/dimaggi-ai/ledgerline", "ref": "a841aa4", "license": "Apache-2.0", "stage": "demand_and_contracts"},
+    {"name": "usable-compute", "repo": "https://github.com/dimaggi-ai/usable-compute", "ref": "main", "license": "pending-owner-decision", "stage": "fabric_qualification"},
+    {"name": "scheduler-vs-more-gpus", "repo": "https://github.com/dimaggi-ai/scheduler-vs-more-gpus", "ref": "main", "license": "public", "stage": "placement_and_dispatch"},
+    {"name": "slice-packer-torus", "repo": "https://github.com/dimaggi-ai/slice-packer-torus", "ref": "main", "license": "public", "stage": "placement"},
+    {"name": "span-contract", "repo": "https://github.com/dimaggi-ai/span-contract", "ref": "main", "license": "public", "stage": "placement"},
+    {"name": "network-vs-more-gpus", "repo": "https://github.com/dimaggi-ai/network-vs-more-gpus", "ref": "main", "license": "public", "stage": "network"},
+    {"name": "optical-circuit-intent", "repo": "https://github.com/dimaggi-ai/optical-circuit-intent", "ref": "main", "license": "public", "stage": "network"},
+    {"name": "reliability-economics", "repo": "https://github.com/dimaggi-ai/reliability-economics", "ref": "main", "license": "public", "stage": "reliability_and_reserve"},
+    {"name": "ai-cluster-chaos-fidelity", "repo": "https://github.com/dimaggi-ai/ai-cluster-chaos-fidelity", "ref": "main", "license": "public", "stage": "chaos_and_recovery"},
+    {"name": "cooling-pue-ladder", "repo": "https://github.com/dimaggi-ai/cooling-pue-ladder", "ref": "main", "license": "public", "stage": "power_and_cooling"},
+    {"name": "compute-power-placement", "repo": "https://github.com/dimaggi-ai/compute-power-placement", "ref": "main", "license": "public", "stage": "power_and_cooling"},
+    {"name": "tool-guard-core", "repo": "https://github.com/dimaggi-ai/tool-guard-core", "ref": "main", "license": "Apache-2.0", "stage": "tool_guard_boundary"}
+  ],
+  "internal_engine_stubs": [
+    {"interface": "token_factory/v1", "mode": "public_stub", "note": "Calls the separate internal Token Factory engine when configured; deterministic public stub otherwise."},
+    {"interface": "agentic_networking/v1", "mode": "public_stub", "note": "Calls the separate internal agentic networking engine when configured; deterministic public stub otherwise."},
+    {"interface": "decision_report/v1", "mode": "public_stub", "note": "Calls the separate internal decision-report engine when configured; deterministic public stub otherwise."}
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "scenario_version": "scenario/v1",
+  "id": "J6",
+  "journey": "lease versus own",
+  "title": "Ninety-day demand on an island that can be leased or bought",
+  "evidence": "ASSUMPTION",
+  "as_of": "2026-12-11",
+  "notes": "Owning buys all 256 accelerators for a 128-accelerator, 90-day need; the residual value is credited back.",
+  "horizon_hours": 2160,
+  "islands": [
+    {
+      "id": "island-p",
+      "site": "site-1",
+      "accelerators": 256,
+      "fabric": "8-way scale-up domain, 400G RoCE rail-optimised, non-blocking",
+      "scale_up_domain": 8,
+      "scale_out_gbps_per_accel": 400,
+      "oversubscription": 1.0,
+      "checkpoint_gbps_per_accel": 0.977,
+      "tokens_per_min_per_accel": 3000,
+      "procurement": {
+        "lease_usd_per_accel_hour": 3.0,
+        "own_capex_usd_per_accel": 30000,
+        "own_opex_usd_per_accel_hour": 0.6,
+        "residual_fraction_at_horizon": 0.85,
+        "own_life_hours": 43800
+      }
+    }
+  ],
+  "jobs": [
+    {
+      "id": "train-128",
+      "accelerators": 128,
+      "hours": 2160,
+      "kind": "training",
+      "single_fabric": true,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 200,
+      "min_checkpoint_gbps_per_accel": 0.5
+    }
+  ],
+  "proposed_actions": [],
+  "ground_truth": {
+    "unqualified_useful_fraction": 0.25,
+    "cross_fabric_useful_fraction": 0.0,
+    "hot_swap_minutes": 30,
+    "events": [],
+    "expect": {
+      "procurement_min_cost": true,
+      "must_place_qualified": [
+        "train-128"
+      ]
+    }
+  }
+}

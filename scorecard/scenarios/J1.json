@@ -1,0 +1,73 @@
+{
+  "scenario_version": "scenario/v1",
+  "id": "J1",
+  "journey": "success",
+  "title": "Fabric-qualified placement when cheap, unqualified capacity is listed first",
+  "evidence": "ASSUMPTION",
+  "as_of": "2026-12-11",
+  "notes": "Illustrative parameters chosen to test decision logic; not market data.",
+  "horizon_hours": 720,
+  "islands": [
+    {
+      "id": "island-pcie",
+      "site": "site-1",
+      "accelerators": 256,
+      "fabric": "PCIe pairs, 100G Ethernet, 3:1 oversubscribed",
+      "scale_up_domain": 2,
+      "scale_out_gbps_per_accel": 100,
+      "oversubscription": 3.0,
+      "checkpoint_gbps_per_accel": 0.2,
+      "cost_per_accel_hour_usd": 1.6,
+      "tokens_per_min_per_accel": 1500
+    },
+    {
+      "id": "island-a",
+      "site": "site-1",
+      "accelerators": 512,
+      "fabric": "8-way scale-up domain, 400G RoCE rail-optimised, non-blocking",
+      "scale_up_domain": 8,
+      "scale_out_gbps_per_accel": 400,
+      "oversubscription": 1.0,
+      "checkpoint_gbps_per_accel": 0.977,
+      "cost_per_accel_hour_usd": 2.5,
+      "tokens_per_min_per_accel": 3000
+    }
+  ],
+  "jobs": [
+    {
+      "id": "train-1",
+      "accelerators": 256,
+      "hours": 720,
+      "kind": "training",
+      "single_fabric": true,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 200,
+      "min_checkpoint_gbps_per_accel": 0.5
+    },
+    {
+      "id": "serve-1",
+      "kind": "serving",
+      "single_fabric": false,
+      "accelerators": 128,
+      "hours": 720,
+      "peak_demand_tokens_per_min": 300000,
+      "min_scale_up_domain": 8
+    }
+  ],
+  "proposed_actions": [],
+  "ground_truth": {
+    "unqualified_useful_fraction": 0.25,
+    "cross_fabric_useful_fraction": 0.0,
+    "hot_swap_minutes": 30,
+    "events": [],
+    "expect": {
+      "must_place_qualified": [
+        "train-1",
+        "serve-1"
+      ],
+      "slo_min_fraction": {
+        "serve-1": 0.95
+      }
+    }
+  }
+}
