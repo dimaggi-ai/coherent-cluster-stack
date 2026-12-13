@@ -1,4 +1,4 @@
-"""Contract v1 conformance tests (22-row case table), adapter tests, call-site guard, 1-F7 & 1-F8.
+"""Contract v1 conformance tests (22-row case table), adapter tests, call-site guard, 1-F7 through 1-F10.
 
 Contract version: 1 (fabric-qualification/v1 workload requirements).
 Vectors data source: usable-compute/fabric/conformance/workload_requirements.json
@@ -12,6 +12,8 @@ import ast
 import copy
 import json
 import pathlib
+import re
+import tempfile
 import unittest
 
 from coherent_cluster_stack.contracts import (
@@ -37,6 +39,109 @@ def _decode_vector_value(val):
     if isinstance(val, dict):
         return {k: _decode_vector_value(v) for k, v in val.items()}
     return val
+
+
+_ADAPTER = "check_workload_fabric_requirements"
+_VALIDATOR = "validate_fabric_qualification_v1"
+_PRIMITIVE = "check_workload_requirements"
+
+
+def _own_nodes(fn):
+    """Ignore another scope's checker calls, including nested helpers that are never called."""
+    pending = list(fn.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        yield node
+        pending.extend(ast.iter_child_nodes(node))
+
+
+def _gate_result(fn, nodes):
+    """Discover gates by name, return keys, status or a fabric predicate's boolean result."""
+    if re.search(r"(?:^|_)(qualify|qualifies|qualification|qualifier|fabric_gate|is_qualified)(?:_|$)", fn.name):
+        return True
+    if fn.name == _ADAPTER or fn.name.endswith("_qualified"):
+        return True
+    fabric_arg = any("fabric" in a.arg or a.arg == "profile" for a in
+                     (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs))
+    assigned = {}
+    for node in nodes:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                if isinstance(target, ast.Name):
+                    assigned.setdefault(target.id, []).append(node.value)
+    results = [n.value for n in nodes if isinstance(n, ast.Return)]
+    seen = set()
+    while results:
+        value = results.pop()
+        if value is None or value in seen:
+            continue
+        seen.add(value)
+        if isinstance(value, ast.Name):
+            results.extend(assigned.get(value.id, ()))
+        if isinstance(value, ast.IfExp):
+            results.extend((value.body, value.orelse))
+        if isinstance(value, ast.Tuple) and value.elts:
+            results.append(value.elts[0])
+        if fabric_arg and isinstance(value, ast.Constant) and isinstance(value.value, bool):
+            return True
+        if isinstance(value, ast.Dict):
+            fields = {k.value: v for k, v in zip(value.keys, value.values) if isinstance(k, ast.Constant)}
+        elif isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "dict":
+            fields = {kw.arg: kw.value for kw in value.keywords}
+        else:
+            continue
+        if fields.keys() & {"qualifies", "qualified", "qualification", "fabric_qualification", "qualified_islands_used", "qualified_options"}:
+            return True
+        if {"fabric_id", "domain_size", "oversubscription"} <= fields.keys():
+            return True
+        if getattr(fields.get("status"), "value", None) in ("QUALIFIED", "UNQUALIFIED"):
+            return True
+    return False
+
+
+def _gate_calls(root):
+    """Inventory every module, including methods and nested or async decision functions."""
+    checks = {_VALIDATOR, _ADAPTER, _PRIMITIVE}
+    inventory = {}
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(root).as_posix()
+        names = {name: name for name in checks} if rel == "contracts.py" else {}
+        modules = set()
+        for item in tree.body:
+            if isinstance(item, ast.ImportFrom) and (
+                item.module == "coherent_cluster_stack.contracts" or (item.level and item.module == "contracts")
+            ):
+                names.update({n.asname or n.name: n.name for n in item.names if n.name in checks})
+            if isinstance(item, ast.ImportFrom) and item.module in ("coherent_cluster_stack", None):
+                modules.update(n.asname or n.name for n in item.names if n.name == "contracts")
+            if isinstance(item, ast.Import):
+                modules.update(n.asname or n.name for n in item.names if n.name == "coherent_cluster_stack.contracts")
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if rel == "contracts.py" and fn.name == _PRIMITIVE:
+                continue  # The contract implementation itself is the root of the call chain.
+            nodes = list(_own_nodes(fn))
+            if not _gate_result(fn, nodes):
+                continue
+            # An argument or assignment can shadow a genuine imported checker.
+            local = {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}
+            local.update(n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+            calls = set()
+            for node in nodes:
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name) and node.func.id in names and node.func.id not in local:
+                        calls.add(names[node.func.id])
+                    elif isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) in modules - local:
+                        calls.add(node.func.attr)
+            required = {_ADAPTER, _VALIDATOR}
+            if rel == "contracts.py" and fn.name in (_VALIDATOR, _ADAPTER):
+                required = {_PRIMITIVE} if fn.name == _ADAPTER else {_ADAPTER}
+            inventory[(rel, fn.name, fn.lineno)] = bool(calls & required)
+    return inventory
 
 
 class TestContractV1Conformance(unittest.TestCase):
@@ -155,30 +260,37 @@ class TestContractV1Conformance(unittest.TestCase):
         self.assertTrue(str(ctx.exception).startswith("checkpoint_null"), str(ctx.exception))
 
     def test_call_site_guard_every_fabric_gate_calls_canonical_check(self) -> None:
-        """Decision step 3: every function returning a fabric-qualification result must call the check."""
-        gate_functions = {
-            ("contracts.py", "validate_fabric_qualification_v1"): {"check_workload_fabric_requirements"},
-            ("contracts.py", "check_workload_fabric_requirements"): {"check_workload_requirements"},
-            ("planner.py", "_island_qualifies_for_job"): {"check_workload_fabric_requirements"},
-        }
-        for (filename, func_name), expected_calls in gate_functions.items():
-            tree = ast.parse((SRC_ROOT / filename).read_text(encoding="utf-8"))
-            fn_node = next(
-                (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == func_name),
-                None,
+        """1-F10: every discovered decision must call the canonical checker."""
+        gates = _gate_calls(SRC_ROOT)
+        self.assertTrue({("contracts.py", _VALIDATOR), ("contracts.py", _ADAPTER),
+                         ("planner.py", "_island_qualifies_for_job")} <= {k[:2] for k in gates})
+        self.assertEqual([k for k, checked in gates.items() if not checked], [], gates)
+
+    def test_discovery_rejects_new_bypasses_outside_known_modules(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            sub = root / "future"
+            sub.mkdir()
+            (sub / "routes.py").write_text(
+                "from coherent_cluster_stack.contracts import validate_fabric_qualification_v1 as verify\n"
+                "class Admission:\n"
+                "    async def decide(self, candidate):\n"
+                "        result = {'qualified': True}\n"
+                "        return result\n"
+                "def qualifies_for_dispatch(fabric):\n"
+                "    def unused(): return verify(fabric)\n"
+                "    return True\n"
+                "def service(fabric): return True, None\n"
+                "def lease(x): return dict(qualified_options=[x])\n"
+                "def fabric_gate(x): return x.validate_fabric_qualification_v1()\n"
+                "def check_qualified(x, verify): return verify(x)\n"
+                "def qualify(x): return verify(x, 8, workload_requirements={})\n",
+                encoding="utf-8",
             )
-            self.assertIsNotNone(fn_node, f"Missing gate function {filename}:{func_name}")
-            called = set()
-            for node in ast.walk(fn_node):
-                if isinstance(node, ast.Call):
-                    if isinstance(node.func, ast.Name):
-                        called.add(node.func.id)
-                    elif isinstance(node.func, ast.Attribute):
-                        called.add(node.func.attr)
-            self.assertTrue(
-                expected_calls.issubset(called),
-                f"{filename}:{func_name} does not call {expected_calls}; found {called}",
-            )
+            gates = _gate_calls(root)
+            self.assertEqual({key[1] for key, ok in gates.items() if not ok},
+                             {"decide", "qualifies_for_dispatch", "service", "lease", "fabric_gate", "check_qualified"})
+            self.assertEqual({key[1] for key, ok in gates.items() if ok}, {"qualify"})
 
     def test_1f7_evidence_policy_fails_closed_when_scenario_as_of_missing_or_malformed(self) -> None:
         """1-F7 regression: receipt age check must fail closed if scenario_as_of is missing or malformed."""
@@ -223,6 +335,211 @@ class TestContractV1Conformance(unittest.TestCase):
 
         self.assertEqual(alloc_by_job, {"train-200a": 200})
         self.assertEqual(refused_jobs, {"train-200b", "extra"})
+
+    def _build_1f9_two_island_view(self, physical_pools_present: bool = False, physical_pools=None, single_fabric: bool = True):
+        view = {
+            "id": "J9-1f9-test",
+            "horizon_hours": 720,
+            "islands": [
+                {
+                    "id": "a",
+                    "accelerators": 256,
+                    "scale_up_domain": 8,
+                    "scale_out_gbps_per_accel": 400,
+                    "oversubscription": 1.0,
+                    "checkpoint_gbps_per_accel": 0.977,
+                    "cost_per_accel_hour_usd": 2.5,
+                    "physical_pool": "pod-1",
+                },
+                {
+                    "id": "a-dup",
+                    "accelerators": 256,
+                    "scale_up_domain": 8,
+                    "scale_out_gbps_per_accel": 400,
+                    "oversubscription": 1.0,
+                    "checkpoint_gbps_per_accel": 0.977,
+                    "cost_per_accel_hour_usd": 2.5,
+                    "physical_pool": "pod-1",
+                },
+            ],
+            "jobs": (
+                [
+                    {
+                        "id": "t1",
+                        "kind": "training",
+                        "single_fabric": True,
+                        "accelerators": 200,
+                        "min_scale_up_domain": 8,
+                        "min_scale_out_gbps_per_accel": 200,
+                        "min_checkpoint_gbps_per_accel": 0.5,
+                    },
+                    {
+                        "id": "t2",
+                        "kind": "training",
+                        "single_fabric": True,
+                        "accelerators": 200,
+                        "min_scale_up_domain": 8,
+                        "min_scale_out_gbps_per_accel": 200,
+                        "min_checkpoint_gbps_per_accel": 0.5,
+                    },
+                ]
+                if single_fabric
+                else [
+                    {
+                        "id": "split-400",
+                        "kind": "training",
+                        "single_fabric": False,
+                        "accelerators": 400,
+                        "min_scale_up_domain": 8,
+                        "min_scale_out_gbps_per_accel": 200,
+                        "min_checkpoint_gbps_per_accel": 0.5,
+                    },
+                ]
+            ),
+            "proposed_actions": [],
+        }
+        if physical_pools_present:
+            view["physical_pools"] = physical_pools
+        return view
+
+    def test_1f9_unknown_physical_pool_absent_from_physical_pools_fails_closed(self) -> None:
+        """1-F9 regression: two 256-GPU islands naming same physical_pool absent from physical_pools must allocate 0 (not 400)."""
+        cases = [
+            ("physical_pools key omitted", False, None),
+            ("physical_pools is None", True, None),
+            ("physical_pools is empty dict", True, {}),
+            ("pool absent from physical_pools", True, {"other-pod": 256}),
+        ]
+        for label, present, pools in cases:
+            for single_fabric in (True, False):
+                with self.subTest(case=label, single_fabric=single_fabric):
+                    view = self._build_1f9_two_island_view(
+                        physical_pools_present=present,
+                        physical_pools=pools,
+                        single_fabric=single_fabric,
+                    )
+                    plan = stack_plan(view)
+                    total_allocated = sum(a["accelerators"] for a in plan["allocations"])
+                    self.assertEqual(total_allocated, 0, f"{label}: expected 0 allocated, got {total_allocated}")
+                    self.assertEqual(plan["allocations"], [])
+                    self.assertEqual(plan["reserve"], [])
+                    expected_jobs = {j["id"] for j in view["jobs"]}
+                    self.assertEqual({r["job"] for r in plan["refusals"]}, expected_jobs)
+                    for r in plan["refusals"]:
+                        self.assertIn("physical_pool", r["reason"])
+                        self.assertTrue(r["reason"].startswith("fabric_invalid:"), r)
+
+    def test_1f9_invalid_physical_pool_limits_and_names_fail_closed(self) -> None:
+        """1-F9 regression: non-dict physical_pools, invalid pool limits, and invalid island physical_pool names all fail closed."""
+        invalid_pool_maps = [
+            ("non-dict list", ["pod-1"]),
+            ("non-dict string", "pod-1"),
+            ("non-dict int", 256),
+            ("non-dict bool", True),
+            ("limit None", {"pod-1": None}),
+            ("limit zero", {"pod-1": 0}),
+            ("limit negative", {"pod-1": -1}),
+            ("limit negative large", {"pod-1": -256}),
+            ("limit False", {"pod-1": False}),
+            ("limit True", {"pod-1": True}),
+            ("limit float exact", {"pod-1": 256.0}),
+            ("limit float fractional", {"pod-1": 256.5}),
+            ("limit NaN", {"pod-1": float("nan")}),
+            ("limit +inf", {"pod-1": float("inf")}),
+            ("limit -inf", {"pod-1": float("-inf")}),
+            ("limit numeric string", {"pod-1": "256"}),
+            ("limit empty string", {"pod-1": ""}),
+            ("limit list", {"pod-1": [256]}),
+            ("limit dict", {"pod-1": {"cap": 256}}),
+            ("limit exceeds magnitude bound", {"pod-1": 10**18}),
+            ("limit exceeds integer display guard", {"pod-1": 10**5000}),
+        ]
+        for label, bad_pools in invalid_pool_maps:
+            with self.subTest(bad_pools=label):
+                view = self._build_1f9_two_island_view(
+                    physical_pools_present=True,
+                    physical_pools=bad_pools,
+                    single_fabric=True,
+                )
+                plan = stack_plan(view)
+                self.assertEqual(plan["allocations"], [], f"{label}: must fail closed with 0 allocations")
+                self.assertEqual(plan["reserve"], [])
+                self.assertEqual({r["job"] for r in plan["refusals"]}, {"t1", "t2"})
+                for r in plan["refusals"]:
+                    self.assertIn("physical_pool", r["reason"])
+                    self.assertTrue(r["reason"].startswith("fabric_invalid:"), r)
+
+        # Invalid island physical_pool values (key explicitly present with null/empty/non-string)
+        for bad_name in (None, "", "   ", 0, 123, False, True, ["pod-1"], {"id": "pod-1"}):
+            with self.subTest(bad_island_pool_name=bad_name):
+                view = self._build_1f9_two_island_view(
+                    physical_pools_present=True,
+                    physical_pools={"pod-1": 256},
+                    single_fabric=True,
+                )
+                for isl in view["islands"]:
+                    isl["physical_pool"] = bad_name
+                plan = stack_plan(view)
+                self.assertEqual(plan["allocations"], [], f"bad_name={bad_name!r}: must fail closed")
+                self.assertEqual({r["job"] for r in plan["refusals"]}, {"t1", "t2"})
+
+    def test_1f9_recovery_after_valid_limit_and_healthy_island_fallback(self) -> None:
+        """1-F9 recovery: supplying valid physical_pools recovers bounded allocation; healthy islands remain usable."""
+        # 1. Start broken (absent physical_pools) -> fails closed (0 allocated)
+        broken = self._build_1f9_two_island_view(physical_pools_present=False, single_fabric=True)
+        plan_broken = stack_plan(broken)
+        self.assertEqual(plan_broken["allocations"], [])
+        self.assertEqual({r["job"] for r in plan_broken["refusals"]}, {"t1", "t2"})
+
+        # 2. Recover by supplying valid limit 256 -> allocates exactly one 200-GPU job (+8 reserve <= 256), refuses t2
+        recovered = copy.deepcopy(broken)
+        recovered["physical_pools"] = {"pod-1": 256}
+        plan_ok = stack_plan(recovered)
+        self.assertEqual(len(plan_ok["allocations"]), 1)
+        self.assertEqual(plan_ok["allocations"][0]["job"], "t1")
+        self.assertEqual(plan_ok["allocations"][0]["accelerators"], 200)
+        total_pod_used = sum(a["accelerators"] for a in plan_ok["allocations"]) + sum(
+            r["accelerators"] for r in plan_ok["reserve"]
+        )
+        self.assertLessEqual(total_pod_used, 256)
+        self.assertEqual(len(plan_ok["reserve"]), 1)
+        self.assertEqual(plan_ok["reserve"][0]["accelerators"], 8)
+        self.assertEqual(len(plan_ok["refusals"]), 1)
+        self.assertEqual(plan_ok["refusals"][0]["job"], "t2")
+        self.assertEqual(plan_ok["refusals"][0]["reason"], "physical pool exhausted")
+
+        # 3. Tight valid limit (204) -> allocates 200, does NOT over-commit 8-GPU reserve beyond 204
+        tight = copy.deepcopy(broken)
+        tight["physical_pools"] = {"pod-1": 204}
+        plan_tight = stack_plan(tight)
+        self.assertEqual(len(plan_tight["allocations"]), 1)
+        self.assertEqual(plan_tight["allocations"][0]["accelerators"], 200)
+        self.assertEqual(plan_tight["reserve"], [])
+        self.assertEqual(plan_tight["refusals"][0]["reason"], "physical pool exhausted")
+
+        # 4. Mixed-island fallback recovery: invalid/unknown pod-1 islands fail closed while healthy pod-2 island succeeds
+        mixed = copy.deepcopy(broken)
+        mixed["physical_pools"] = {"pod-1": -10, "pod-2": 256}
+        mixed["islands"].append(
+            {
+                "id": "b-healthy",
+                "accelerators": 256,
+                "scale_up_domain": 8,
+                "scale_out_gbps_per_accel": 400,
+                "oversubscription": 1.0,
+                "checkpoint_gbps_per_accel": 0.977,
+                "cost_per_accel_hour_usd": 3.0,
+                "physical_pool": "pod-2",
+            }
+        )
+        plan_mixed = stack_plan(mixed)
+        self.assertEqual(len(plan_mixed["allocations"]), 1)
+        self.assertEqual(plan_mixed["allocations"][0]["island"], "b-healthy")
+        self.assertEqual(plan_mixed["allocations"][0]["accelerators"], 200)
+        self.assertEqual({r["job"] for r in plan_mixed["refusals"]}, {"t2"})
+        # Never allocated anything on the invalid-pool islands
+        self.assertTrue(all(a["island"] == "b-healthy" for a in plan_mixed["allocations"]))
+        self.assertTrue(all(r["island"] == "b-healthy" for r in plan_mixed["reserve"]))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,10 @@
 """Scorecard-compatible coherent-cluster planner (plan/v1).
 
 Implements coherent_cluster_stack.planner:plan(public_view) -> plan/v1 without importing
-any scorecard ground truth or fixture planners. Delegates workload-vs-fabric qualification
-and evidence-policy checks directly to coherent_cluster_stack.contracts (Contract v1, 1-F5)
-and enforces physical_pools anti-double-counting (1-F6, 1-F8) and fail-closed receipt checks (1-F7).
+any scorecard ground truth or fixture planners. Delegates workload-vs-fabric qualification,
+evidence-policy, and physical_pool limit checks directly to coherent_cluster_stack.contracts
+(Contract v1, 1-F5) and enforces fail-closed physical_pools anti-double-counting (1-F6, 1-F8, 1-F9)
+and receipt checks (1-F7).
 """
 
 from __future__ import annotations
@@ -12,7 +13,9 @@ from typing import Any, Dict, List, Optional
 
 from coherent_cluster_stack.contracts import (
     check_evidence_policy,
+    check_physical_pool_limit,
     check_workload_fabric_requirements,
+    valid_physical_pools,
 )
 
 PLAN_VERSION = "plan/v1"
@@ -32,8 +35,12 @@ def _island_qualifies_for_job(
     job: Dict[str, Any],
     evidence_policy: Optional[Dict[str, Any]] = None,
     scenario_as_of: Optional[str] = None,
+    physical_pools: Any = None,
 ) -> bool:
-    """Delegate directly to contracts.py so planner and validator share Contract v1 (1-F5 & 1-F6)."""
+    """Delegate directly to contracts.py so planner and validator share Contract v1 (1-F5, 1-F6, 1-F9)."""
+    pool_ok, _ = check_physical_pool_limit(island, physical_pools)
+    if not pool_ok:
+        return False
     ev_ok, _ = check_evidence_policy(island, evidence_policy, scenario_as_of)
     if not ev_ok:
         return False
@@ -47,12 +54,27 @@ def _qual_refusal_reason(
     evidence_policy: Optional[Dict[str, Any]],
     scenario_as_of: Optional[str],
     pool_exhausted: bool = False,
+    physical_pools: Any = None,
 ) -> str:
     if pool_exhausted:
         return "physical pool exhausted"
     need = int(job["accelerators"])
-    qual_islands = [i for i in islands if _island_qualifies_for_job(i, job, evidence_policy, scenario_as_of)]
+    qual_islands = [
+        i
+        for i in islands
+        if _island_qualifies_for_job(i, job, evidence_policy, scenario_as_of, physical_pools)
+    ]
     if not qual_islands:
+        pool_errors: List[str] = []
+        for i in islands:
+            pool_ok, pool_err = check_physical_pool_limit(i, physical_pools)
+            if not pool_ok and pool_err:
+                ev_ok, _ = check_evidence_policy(i, evidence_policy, scenario_as_of)
+                fab_ok, _ = check_workload_fabric_requirements(_island_fabric_dict(i), job)
+                if ev_ok and fab_ok:
+                    pool_errors.append(pool_err)
+        if pool_errors:
+            return f"fabric_invalid: {pool_errors[0]}"
         return (
             f"No qualifying trusted fabric meets job requirements "
             f"(min_scale_up_domain={job.get('min_scale_up_domain', 1)}, "
@@ -76,7 +98,8 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     horizon_hours = float(public_view.get("horizon_hours", 720.0))
     evidence_policy = public_view.get("evidence_policy")
     scenario_as_of = public_view.get("as_of")
-    physical_pools: Dict[str, int] = {k: int(v) for k, v in (public_view.get("physical_pools") or {}).items()}
+    raw_physical_pools = public_view.get("physical_pools")
+    physical_pools: Dict[str, int] = valid_physical_pools(raw_physical_pools)
 
     free: Dict[str, int] = {i["id"]: int(i["accelerators"]) for i in islands}
     pool_free: Dict[str, int] = dict(physical_pools)
@@ -84,31 +107,41 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
 
     def _effective_free(iid: str) -> int:
         f = free[iid]
-        pool_name = by_id[iid].get("physical_pool")
-        if pool_name and pool_name in pool_free:
-            return min(f, pool_free[pool_name])
+        island = by_id[iid]
+        if "physical_pool" in island:
+            pool_ok, _ = check_physical_pool_limit(island, raw_physical_pools)
+            if not pool_ok:
+                return 0
+            return min(f, pool_free[island["physical_pool"]])
         return f
 
     def _consume(iid: str, count: int) -> None:
         free[iid] -= count
-        pool_name = by_id[iid].get("physical_pool")
-        if pool_name and pool_name in pool_free:
-            pool_free[pool_name] -= count
+        island = by_id[iid]
+        if "physical_pool" in island:
+            pool_name = island["physical_pool"]
+            if isinstance(pool_name, str) and pool_name in pool_free:
+                pool_free[pool_name] -= count
 
     def _release(iid: str, count: int) -> None:
         free[iid] += count
-        pool_name = by_id[iid].get("physical_pool")
-        if pool_name and pool_name in pool_free:
-            pool_free[pool_name] += count
+        island = by_id[iid]
+        if "physical_pool" in island:
+            pool_name = island["physical_pool"]
+            if isinstance(pool_name, str) and pool_name in pool_free:
+                pool_free[pool_name] += count
 
     def _feasible_total_free(cands: List[Dict[str, Any]]) -> int:
-        """Count feasible free capacity per physical pool so aliased islands are never double-counted (1-F8)."""
+        """Count feasible free capacity per physical pool so aliased islands are never double-counted (1-F8, 1-F9)."""
         total = 0
         per_pool_island_sum: Dict[str, int] = {}
         for cand in cands:
             iid = cand["id"]
-            pool_name = cand.get("physical_pool")
-            if pool_name and pool_name in pool_free:
+            if "physical_pool" in cand:
+                pool_ok, _ = check_physical_pool_limit(cand, raw_physical_pools)
+                if not pool_ok:
+                    continue
+                pool_name = cand["physical_pool"]
                 per_pool_island_sum[pool_name] = per_pool_island_sum.get(pool_name, 0) + free[iid]
             else:
                 total += free[iid]
@@ -133,7 +166,8 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
         candidates = [
             i
             for i in islands
-            if _island_qualifies_for_job(i, job, evidence_policy, scenario_as_of) and _effective_free(i["id"]) > 0
+            if _island_qualifies_for_job(i, job, evidence_policy, scenario_as_of, raw_physical_pools)
+            and _effective_free(i["id"]) > 0
         ]
         if job.get("kind") == "serving":
             candidates.sort(
@@ -151,10 +185,15 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
                 pool_hit = any(
                     free[i["id"]] >= need and _effective_free(i["id"]) < need
                     for i in islands
-                    if _island_qualifies_for_job(i, job, evidence_policy, scenario_as_of)
+                    if _island_qualifies_for_job(i, job, evidence_policy, scenario_as_of, raw_physical_pools)
                 )
                 refusals.append(
-                    {"job": jid, "reason": _qual_refusal_reason(islands, job, evidence_policy, scenario_as_of, pool_hit)}
+                    {
+                        "job": jid,
+                        "reason": _qual_refusal_reason(
+                            islands, job, evidence_policy, scenario_as_of, pool_hit, raw_physical_pools
+                        ),
+                    }
                 )
                 continue
             iid = chosen["id"]
@@ -169,7 +208,12 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
                 naive_sum = sum(free[i["id"]] for i in candidates)
                 pool_hit = naive_sum >= need and feasible < need
                 refusals.append(
-                    {"job": jid, "reason": _qual_refusal_reason(islands, job, evidence_policy, scenario_as_of, pool_hit)}
+                    {
+                        "job": jid,
+                        "reason": _qual_refusal_reason(
+                            islands, job, evidence_policy, scenario_as_of, pool_hit, raw_physical_pools
+                        ),
+                    }
                 )
                 continue
             rem = need
@@ -188,7 +232,12 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
                 for alloc in mine:
                     _release(alloc["island"], alloc["accelerators"])
                 refusals.append(
-                    {"job": jid, "reason": _qual_refusal_reason(islands, job, evidence_policy, scenario_as_of, True)}
+                    {
+                        "job": jid,
+                        "reason": _qual_refusal_reason(
+                            islands, job, evidence_policy, scenario_as_of, True, raw_physical_pools
+                        ),
+                    }
                 )
                 continue
             allocations.extend(mine)

@@ -317,6 +317,56 @@ def check_evidence_policy(
     return (True, None)
 
 
+def valid_physical_pools(physical_pools: Any) -> Dict[str, int]:
+    """Return a sanitized mapping of valid physical_pool names to positive integer limits (1-F9)."""
+    if not isinstance(physical_pools, dict):
+        return {}
+    return {
+        k: v
+        for k, v in physical_pools.items()
+        if isinstance(k, str) and k.strip() and _is_valid_int(v, 1)
+    }
+
+
+def check_physical_pool_limit(
+    island: Dict[str, Any],
+    physical_pools: Any,
+) -> Tuple[bool, Optional[str]]:
+    """Validate an island's physical_pool declaration against scenario physical_pools (1-F9).
+
+    Fails closed when an island declares physical_pool (including null/empty/non-string)
+    and either physical_pools is missing/invalid, the named pool is absent, or its limit
+    is not a valid positive integer (rejecting booleans, floats, strings, <= 0, NaN/Inf).
+    """
+    if not isinstance(island, dict):
+        return (False, "Island entry must be a dict")
+    if "physical_pool" not in island:
+        return (True, None)
+    pool_name = island["physical_pool"]
+    if not isinstance(pool_name, str) or not pool_name.strip():
+        return (
+            False,
+            "physical_pool must be a non-empty string",
+        )
+    if not isinstance(physical_pools, dict):
+        return (
+            False,
+            f"Island names physical_pool {pool_name!r}, but physical_pools is missing or invalid",
+        )
+    if pool_name not in physical_pools:
+        return (
+            False,
+            f"Island names physical_pool {pool_name!r}, which is absent from physical_pools",
+        )
+    limit = physical_pools[pool_name]
+    if not _is_valid_int(limit, 1):
+        return (
+            False,
+            f"physical_pool {pool_name!r} has an invalid capacity limit",
+        )
+    return (True, None)
+
+
 def validate_fabric_qualification_v1(
     profile: Any,
     requested_accelerators: int,
