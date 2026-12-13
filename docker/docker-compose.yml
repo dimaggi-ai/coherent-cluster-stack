@@ -1,14 +1,4 @@
 services:
-  frr-fabric:
-    image: quay.io/frrouting/frr:10.7.1
-    container_name: ccs-frr-fabric
-    cap_add:
-      - NET_ADMIN
-    volumes:
-      - ./frr_j4_fault.sh:/scripts/frr_j4_fault.sh:ro
-      - m2-telemetry:/run/m2-telemetry
-    command: ["sh", "/scripts/frr_j4_fault.sh"]
-
   coherent-stack:
     build:
       context: ..
@@ -16,9 +6,13 @@ services:
     container_name: ccs-stack-runner
     ports:
       - "9400:9400"
-    depends_on:
-      - frr-fabric
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /run/m2-challenge/frr_j4_challenge.json"]
+      interval: 1s
+      timeout: 2s
+      retries: 15
     volumes:
+      - m2-challenge:/run/m2-challenge
       - m2-telemetry:/run/m2-telemetry:ro
     command:
       [
@@ -27,14 +21,34 @@ services:
         "coherent_cluster_stack.m2_harness",
         "--mode",
         "docker",
+        "--challenge-file",
+        "/run/m2-challenge/frr_j4_challenge.json",
         "--fault-receipt",
         "/run/m2-telemetry/frr_j4_fault_receipt.json",
         "--wait-receipt-seconds",
-        "10",
+        "15",
         "--require-live-fault",
         "--serve-seconds",
-        "25",
+        "25"
       ]
+
+  frr-fabric:
+    image: quay.io/frrouting/frr:10.7.1
+    container_name: ccs-frr-fabric
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      coherent-stack:
+        condition: service_healthy
+    environment:
+      - M2_CHALLENGE_FILE=/run/m2-challenge/frr_j4_challenge.json
+      - M2_RECEIPT_FILE=/run/m2-telemetry/frr_j4_fault_receipt.json
+      - M2_CHALLENGE_WAIT_SECONDS=15
+    volumes:
+      - ./frr_j4_fault.sh:/scripts/frr_j4_fault.sh:ro
+      - m2-challenge:/run/m2-challenge:ro
+      - m2-telemetry:/run/m2-telemetry
+    command: ["sh", "/scripts/frr_j4_fault.sh"]
 
   m3-serving:
     build:
@@ -59,4 +73,5 @@ services:
       - m3-serving
 
 volumes:
+  m2-challenge:
   m2-telemetry:

@@ -1,0 +1,65 @@
+# M2 Docker Emulation Harness
+
+This directory defines the M2 Docker emulation stack (`coherent-stack`, `frr-fabric`, and `prometheus`) for running Journey 3 (multi-site refusal) and Journey 4 (FRR dummy-rail link-flap observation alongside simulated 512-GPU hot-swap reserve cutover).
+
+## Usage
+
+### Offline / CI Mode (No Docker Required)
+
+```bash
+make m2-demo
+# Equivalent:
+PYTHONPATH=src:. python3 -m coherent_cluster_stack.m2_harness --mode offline
+```
+
+- Runs completely offline with zero network calls and zero container/volume writes.
+- Emits `SIMULATED` on all clocks, journeys, and the overall report (`emulated_time_seconds` is `null`).
+- Passing `--fault-receipt` in `--mode offline` is refused fail-closed (`offline_mode_disallows_live_receipt`).
+
+### Docker Compose Mode
+
+```bash
+docker compose -f docker/docker-compose.yml up --build -d
+# Scrape Prometheus exposition at http://localhost:9400/metrics and PromQL at http://localhost:9090
+docker compose -f docker/docker-compose.yml down -v
+```
+
+## 4-F6 Challenge-Bound Receipt Protocol & Race Prevention
+
+To prevent stale manual receipts (e.g. dated `2026-01-01`), replays, and startup races from earning `EMULATED-MEASURED`:
+
+1. **Harness issues per-run challenge first:** `coherent-stack` starts without waiting on `frr-fabric`, generates a fresh 256-bit CSPRNG `challenge` (`secrets.token_hex(32)`) and unique `run_id`, and atomically writes `/run/m2-challenge/frr_j4_challenge.json` (`fault-challenge/v1`).
+2. **Compose gates container startup:** `coherent-stack` exposes a Docker `healthcheck` (`test -s /run/m2-challenge/frr_j4_challenge.json`), and `frr-fabric` declares `depends_on: coherent-stack: condition: service_healthy`.
+3. **Script fails closed before writing:** `frr_j4_fault.sh` independently polls for a valid `fault-challenge/v1` challenge file (bounded by `M2_CHALLENGE_WAIT_SECONDS`, default `15`) and exits non-zero without running `iproute2` or writing any receipt if absent or malformed.
+4. **Volume directional isolation:**
+   - `m2-challenge` is mounted read-write on `coherent-stack` and `:ro` on `frr-fabric`.
+   - `m2-telemetry` is mounted read-write on `frr-fabric` and `:ro` on `coherent-stack`.
+5. **Strict receipt verification (`verify_fault_receipt`):** `coherent-stack` verifies all of the following before accepting a receipt:
+   - Regular non-symlink file, non-empty, bounded size (`<= 65536` bytes), strict UTF-8 JSON with no duplicate keys and no `NaN`/`Infinity`/overflow non-finite values.
+   - Exact schema (`measurement-receipt/v1`), evidence class (`EMULATED-MEASURED`), origin (`source`, `cluster_id`, `fault_action`), and observed `UP -> DOWN -> UP` transition.
+   - Constant-time match against the harness's in-memory `challenge` and `run_id`.
+   - Strict ISO-8601 UTC `observed_at_utc` consistent with `as_of`, non-future relative to verification UTC time (and optional `reference_date`), not predating harness `run_started_at`, and within `max_receipt_age_seconds` (default `120s`).
+   - Finite positive `observed_duration_seconds` within `max_receipt_age_seconds`.
+   - Single-use consumption via `ReceiptReplayGuard` (rejects replayed `challenge`, `run_id`, or canonical receipt digest).
+6. **Cleanup:** `coherent-stack` removes the challenge file on exit (including `SIGTERM`) so stale challenges are not left on reused volumes.
+
+## Evidence-Class Boundaries
+
+Only the container-observed `iproute2` link-flap command duration can carry `EMULATED-MEASURED`:
+
+| Output Field / Metric | Evidence Class (with verified live receipt) | Evidence Class (offline / invalid receipt) |
+|---|---|---|
+| `clocks.emulated_time_seconds` (`clocks.emulated_time_evidence_class`) | `EMULATED-MEASURED` (`observed_link_flap_command_duration_only`) | `SIMULATED` (`null` value) |
+| `coherent_cluster_observed_fault_recovery_seconds` (Prometheus) | `EMULATED-MEASURED` (emitted only when verified) | Not emitted |
+| `clocks.simulator_time_seconds` / `coherent_cluster_simulated_recovery_seconds` | `SIMULATED` (`1800.0s`) | `SIMULATED` (`1800.0s`) |
+| `journeys.J4.evidence_class` & `journeys.J4.cutover` & Tool Guard audit | `SIMULATED` | `SIMULATED` |
+| `journeys.J3.evidence_class` | `SIMULATED` | `SIMULATED` |
+| Whole report `evidence_class` & `coherent_cluster_journey_pass` | `SIMULATED` | `SIMULATED` |
+
+## Trust Model and Limits
+
+- **What this enforces:** Prevents accidental stale/manual receipts, cross-run and same-challenge replays, missing/malformed/nonfinite/future receipts, pre-challenge compose write races, and over-promotion of simulated recovery to `EMULATED-MEASURED`.
+- **Co-located Docker trust boundary (not hardware attestation):** The per-run `challenge` is a plaintext nonce shared over a local Docker volume without TPM/TEE attestation, signed container identities, or mTLS. A privileged host process or user with direct access to the Docker volumes during an active run window can read the challenge file and craft a matching receipt.
+- **In-process replay guard:** `ReceiptReplayGuard` tracks consumed receipts in process memory; cross-process/cross-run replay protection relies on fresh 256-bit per-run challenges and UTC run-window checks.
+- **Emulation scope, not physical fabric recovery:** `frr_j4_fault.sh` toggles Linux `dummy` interfaces (`fab0` -> `fab1`) via `iproute2` inside `quay.io/frrouting/frr:10.7.1`. `observed_duration_seconds` measures container kernel command-execution latency only—not hardware switch BGP/ECMP convergence, RDMA/NVLink failover, checkpoint reload, or production 512-GPU training recovery.
+- **Shared host UTC clock assumption:** Both containers run on the same Docker host kernel clock; distributed cross-host clock skew is out of scope for M2 local emulation.
