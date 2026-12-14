@@ -8,11 +8,14 @@ import io
 import json
 import os
 import pathlib
+import runpy
+import sys
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from typing import Any, Dict, Optional
 
 from coherent_cluster_stack.contracts import ToolGuardGate
@@ -64,6 +67,9 @@ def _build_receipt(
         "observed_route_before": "present:fab0",
         "observed_route_fault": "absent",
         "observed_route_recovered": "present:fab1",
+        "measurement_clock": "time.monotonic_ns",
+        "observed_start_ns": 1_000_000_000,
+        "observed_end_ns": 1_042_100_000,
         "observed_duration_seconds": observed_duration_seconds,
     }
 
@@ -672,6 +678,168 @@ class TestM2DockerHarness(unittest.TestCase):
             )
             self.assertIsNotNone(doc_ok, f"Expected same-second shell UTC timestamp to pass, got {err_ok}")
             self.assertIsNone(err_ok)
+
+    def test_receipt_requires_exact_scope_routes_and_elapsed_clock(self) -> None:
+        """A failed check must neither publish measurements nor consume the valid retry."""
+        now = datetime.datetime.now(datetime.timezone.utc)
+        chal, _ = generate_fault_challenge(issued_at_utc=now)
+        valid = _build_receipt(challenge=chal["challenge"], run_id=chal["run_id"], observed_at_utc=now.isoformat())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "receipt.json"
+            guard = ReceiptReplayGuard()
+
+            def verify(doc):
+                _write_json_atomic(path, doc)
+                return verify_fault_receipt(
+                    str(path), expected_challenge=chal["challenge"], expected_run_id=chal["run_id"],
+                    run_started_at=now, verified_at_utc=now + datetime.timedelta(seconds=1), replay_guard=guard,
+                )
+
+            for key, wrong in (
+                ("measurement_scope", "all_metrics"), ("measurement_clock", "time.time_ns"),
+                ("observed_route_before", "absent"), ("observed_route_fault", "present:fab0"),
+                ("observed_route_recovered", "present:fab0"), ("observed_route_recovered", "absent"),
+                ("observed_start_ns", True), ("observed_start_ns", -1), ("observed_end_ns", 1_042_100_000.0),
+                ("observed_end_ns", 1_000_000_000), ("observed_end_ns", 999_999_999),
+                ("observed_end_ns", 2**63), ("observed_duration_seconds", 0.001),
+                ("observed_duration_seconds", 10**400),
+            ):
+                for variant in ("missing", "wrong"):
+                    with self.subTest(key=key, variant=variant, value=wrong):
+                        doc = dict(valid)
+                        if variant == "missing":
+                            del doc[key]
+                        else:
+                            doc[key] = wrong
+                        result, err = verify(doc)
+                        self.assertIsNone(result)
+                        self.assertTrue(err)
+
+            # A genuine one-millisecond observation is valid when its ticks agree.
+            valid.update(observed_end_ns=1_001_000_000, observed_duration_seconds=0.001)
+            self.assertEqual(verify(valid), (valid, None))
+            self.assertEqual(verify(valid), (None, "replayed_receipt_challenge"))
+
+    def test_unverified_measurements_stay_out_of_prometheus(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "receipt.json"
+            for issue in ("legacy", "route", "scope", "mismatch"):
+                def respond(chal):
+                    doc = _build_receipt(
+                        challenge=chal["challenge"], run_id=chal["run_id"],
+                        observed_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    )
+                    if issue == "legacy":
+                        for key in ("observed_start_ns", "observed_end_ns", "measurement_clock"):
+                            del doc[key]
+                        doc["observed_duration_seconds"] = 0.001
+                    elif issue == "route":
+                        doc["observed_route_fault"] = "present:fab0"
+                    elif issue == "scope":
+                        doc["measurement_scope"] = "all_metrics"
+                    else:
+                        doc["observed_duration_seconds"] = 0.001
+                    _write_json_atomic(path, doc)
+
+                with self.subTest(issue=issue):
+                    report = run_m2_journeys(
+                        mode="docker", fault_receipt_path=str(path), on_challenge_ready=respond,
+                        require_live_fault=True, replay_guard=ReceiptReplayGuard(),
+                    )
+                    self.assertFalse(report["journeys"]["J4"]["passed"])
+                    self.assertFalse(report["journeys"]["J4"]["fault_injection_observed"])
+                    self.assertIsNone(report["measurement_receipt"])
+                    self.assertIsNone(report["clocks"]["emulated_time_seconds"])
+                    self.assertNotIn("EMULATED-MEASURED", format_prometheus_metrics(report))
+
+    def test_frr_script_measures_observed_transition_or_writes_nothing(self) -> None:
+        """Run the script's Python payload with synthetic ip output and a controlled clock."""
+        source = (REPO_ROOT / "docker/frr_j4_fault.sh").read_text(encoding="utf-8")
+        payload = source.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        prefix = "10.250.0.0/24"
+        route0 = [{"dst": prefix, "dev": "fab0"}]
+        route1 = [{"dst": prefix, "dev": "fab1"}]
+        up = ["BROADCAST", "UP", "LOWER_UP"]
+        commands = [
+            ("link add fab0 type dummy", None),
+            ("link set fab0 up", None),
+            ("addr replace 10.250.0.1/24 dev fab0", None),
+            ("-j link show dev fab0", [{"ifname": "fab0", "flags": up}]),
+            ("-j -4 route show exact " + prefix, route0),
+            ("link set fab0 down", None),
+            ("-j link show dev fab0", [{"ifname": "fab0", "flags": ["BROADCAST"]}]),
+            ("-j -4 route show exact " + prefix, []),
+            ("link add fab1 type dummy", None),
+            ("link set fab1 up", None),
+            ("addr replace 10.250.0.1/24 dev fab1", None),
+            ("-j link show dev fab1", [{"ifname": "fab1", "flags": up}]),
+            ("-j -4 route show exact " + prefix, route1),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            script, request, receipt = root / "measurement.py", root / "challenge.json", root / "receipt.json"
+            script.write_text(payload, encoding="utf-8")
+
+            def measure(chal, *, changes=None, ticks=(100, 133)):
+                _write_json_atomic(request, chal)
+                argv = [str(script), str(request), str(receipt), chal["challenge"], chal["run_id"], chal["cluster_id"]]
+                readings = iter(ticks)
+
+                def fake_ip(args, **kwargs):
+                    step = run.call_count - 1
+                    cmd, response = commands[step]
+                    self.assertEqual(args, ["ip", *cmd.split()])
+                    self.assertIs(kwargs["check"], True)
+                    self.assertEqual(kwargs["timeout"], 2)
+                    value = (changes or {}).get(step, response)
+                    if isinstance(value, Exception):
+                        raise value
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps(value))
+
+                def read_clock():
+                    self.assertEqual(run.call_count, (5, 11)[clock.call_count - 1])
+                    return next(readings)
+
+                with patch.object(sys, "argv", argv), patch.object(subprocess, "run", side_effect=fake_ip) as run, \
+                        patch.object(time, "monotonic_ns", side_effect=read_clock) as clock:
+                    runpy.run_path(str(script), run_name="__main__")
+                    self.assertEqual(run.call_count, len(commands))
+                    self.assertEqual(clock.call_count, 2)
+
+            challenge, _ = generate_fault_challenge()
+            for step, value, error in (
+                (0, subprocess.CalledProcessError(1, "ip"), subprocess.CalledProcessError),
+                (7, subprocess.TimeoutExpired("ip", 2), subprocess.TimeoutExpired),
+                (4, [], ValueError),
+                (6, [{"ifname": "fab0", "flags": up}], ValueError),
+                (7, route0, ValueError),
+                (12, [], ValueError),
+                (12, route0, ValueError),
+                (12, route1 + route0, ValueError),
+                (12, [dict(route1[0], flags=["linkdown"])], ValueError),
+                (12, [dict(route1[0], type="unreachable")], ValueError),
+                (12, [dict(route1[0], dst="10.250.99.0/24")], ValueError),
+            ):
+                with self.subTest(step=step, value=value):
+                    with self.assertRaises(error):
+                        measure(challenge, changes={step: value})
+                    self.assertFalse(receipt.exists())
+            for ticks in ((100, 100), (100, 99), (-1, 101), (True, 101)):
+                with self.subTest(ticks=ticks):
+                    with self.assertRaises(ValueError):
+                        measure(challenge, ticks=ticks)
+                    self.assertFalse(receipt.exists())
+
+            # A sub-microsecond synthetic interval must survive receipt and export unchanged.
+            report = run_m2_journeys(
+                mode="docker", fault_receipt_path=str(receipt), on_challenge_ready=measure,
+                require_live_fault=True, replay_guard=ReceiptReplayGuard(),
+            )
+            self.assertTrue(report["all_passed"], report["measurement_receipt_status"])
+            self.assertEqual(report["clocks"]["emulated_time_seconds"], 33 / 1_000_000_000)
+            self.assertEqual(report["measurement_receipt"]["observed_start_ns"], 100)
+            self.assertEqual(report["measurement_receipt"]["observed_end_ns"], 133)
+            self.assertIn(" 3.3e-08", format_prometheus_metrics(report))
 
     def test_4f6_compose_and_frr_script_prevent_pre_challenge_write_race(self) -> None:
         """4-F6 race prevention: FRR script refuses to write before challenge exists; compose gates startup."""
