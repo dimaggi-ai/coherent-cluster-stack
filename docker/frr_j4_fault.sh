@@ -44,18 +44,6 @@ is_valid_id() {
   printf '%s' "$1" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$'
 }
 
-now_ns() {
-  val=$(date +%s%N 2>/dev/null || true)
-  case "${val}" in
-    ""|*[!0-9]*)
-      echo "$(date -u +%s)000000000"
-      ;;
-    *)
-      echo "${val}"
-      ;;
-  esac
-}
-
 # Avoid pre-challenge race (4-F6): NEVER inject fault or write receipt before a valid
 # per-run harness challenge exists at CHALLENGE_FILE.
 CHALLENGE=""
@@ -94,58 +82,123 @@ if [ -z "${CHALLENGE}" ] || [ -z "${RUN_ID}" ] || [ -z "${CLUSTER_ID}" ]; then
   exit 1
 fi
 
-# Create primary fabric rail fab0 and verify UP + route
-ip link add fab0 type dummy 2>/dev/null || true
-ip link set fab0 up
-ip addr replace 10.250.0.1/24 dev fab0
+# Keep the timer and all ip calls in one interpreter. A failed command,
+# unreadable observation or non-advancing clock must never produce a receipt.
+python3 -I -B - "${CHALLENGE_FILE}" "${RECEIPT}" "${CHALLENGE}" "${RUN_ID}" "${CLUSTER_ID}" <<'PY'
+import datetime
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
 
-STATE_BEFORE=$(ip -o link show fab0 | grep -q "UP" && echo "UP" || echo "DOWN")
-ROUTE_BEFORE=$(ip route show 10.250.0.0/24 | grep -q "dev fab0" && echo "present:fab0" || echo "absent")
+challenge_file, receipt_file, challenge, run_id, cluster_id = sys.argv[1:]
+prefix = "10.250.0.0/24"
+address = "10.250.0.1/24"
 
-# Inject real link-down fault on fab0 and observe DOWN + route loss
-T_START_NS=$(now_ns)
-ip link set fab0 down
-STATE_FAULT=$(ip -o link show fab0 | grep -q ",UP" && echo "UP" || echo "DOWN")
-ROUTE_FAULT=$(ip route show 10.250.0.0/24 | grep -q "dev fab0" && echo "present:fab0" || echo "absent")
 
-# Cut over to warm-spare rail fab1 and observe UP + route restoration
-ip link add fab1 type dummy 2>/dev/null || true
-ip link set fab1 up
-ip addr replace 10.250.0.1/24 dev fab1
-T_END_NS=$(now_ns)
+def unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return data
 
-STATE_RECOVERED=$(ip -o link show fab1 | grep -q "UP" && echo "UP" || echo "DOWN")
-ROUTE_RECOVERED=$(ip route show 10.250.0.0/24 | grep -q "dev fab1" && echo "present:fab1" || echo "absent")
 
-ELAPSED_S=$(awk -v s="${T_START_NS}" -v e="${T_END_NS}" 'BEGIN { d = (e - s) / 1000000000.0; if (d <= 0) d = 0.001; printf "%.6f", d }')
-OBSERVED_AT_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-AS_OF=$(printf '%s' "${OBSERVED_AT_UTC}" | cut -c1-10)
+def ip(*args):
+    return subprocess.run(
+        ["ip", *args], check=True, stdout=subprocess.PIPE, text=True, timeout=2
+    ).stdout
 
-RECEIPT_DIR=$(dirname "${RECEIPT}")
-mkdir -p "${RECEIPT_DIR}"
 
-cat <<JSON > "${RECEIPT}.tmp"
-{
-  "schema_version": "measurement-receipt/v1",
-  "source": "frr-fabric (quay.io/frrouting/frr:10.7.1 iproute2 link-down fault injection)",
-  "as_of": "${AS_OF}",
-  "observed_at_utc": "${OBSERVED_AT_UTC}",
-  "cluster_id": "${CLUSTER_ID}",
-  "run_id": "${RUN_ID}",
-  "challenge": "${CHALLENGE}",
-  "evidence_class": "EMULATED-MEASURED",
-  "measurement_scope": "observed_link_flap_command_duration_only",
-  "fault_action": "ip link set fab0 down -> hot-swap fab1 up",
-  "observed_state_before": "${STATE_BEFORE}",
-  "observed_state_fault": "${STATE_FAULT}",
-  "observed_state_recovered": "${STATE_RECOVERED}",
-  "observed_route_before": "${ROUTE_BEFORE}",
-  "observed_route_fault": "${ROUTE_FAULT}",
-  "observed_route_recovered": "${ROUTE_RECOVERED}",
-  "observed_duration_seconds": ${ELAPSED_S}
+def observe(device, expected_state, expected_route):
+    links = json.loads(ip("-j", "link", "show", "dev", device), object_pairs_hook=unique_fields)
+    if (not isinstance(links, list) or len(links) != 1
+            or not isinstance(links[0], dict) or links[0].get("ifname") != device):
+        raise ValueError("missing or ambiguous link")
+    flags = links[0].get("flags")
+    if not isinstance(flags, list) or not flags or not all(isinstance(f, str) for f in flags):
+        raise ValueError("missing or malformed link flags")
+    state = "UP" if "UP" in flags else "DOWN"
+    routes = json.loads(ip("-j", "-4", "route", "show", "exact", prefix), object_pairs_hook=unique_fields)
+    if routes == []:
+        route = "absent"
+    else:
+        if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
+            raise ValueError("ambiguous route for test prefix")
+        record = routes[0]
+        flags = record.get("flags", [])
+        if (record.get("dst") != prefix or record.get("dev") != device
+                or record.get("type", "unicast") != "unicast"
+                or not isinstance(flags, list) or not all(isinstance(f, str) for f in flags)
+                or "linkdown" in flags):
+            raise ValueError("unexpected route for test prefix")
+        route = "present:" + device
+    if (state, route) != (expected_state, expected_route):
+        raise ValueError(f"unexpected {device} transition: {state}, {route}")
+    return state, route
+
+
+def clock_ns():
+    value = time.monotonic_ns()
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError("invalid monotonic clock reading")
+    return value
+
+
+# Confirm the polled fields still belong to one valid challenge before
+# creating either dummy interface.
+request = json.loads(Path(challenge_file).read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+if (request.get("schema_version") != "fault-challenge/v1" or request.get("challenge") != challenge
+        or request.get("run_id") != run_id or request.get("cluster_id") != cluster_id):
+    raise ValueError("challenge changed before measurement")
+
+ip("link", "add", "fab0", "type", "dummy")
+ip("link", "set", "fab0", "up")
+ip("addr", "replace", address, "dev", "fab0")
+before, route_before = observe("fab0", "UP", "present:fab0")
+
+start_ns = clock_ns()
+ip("link", "set", "fab0", "down")
+fault, route_fault = observe("fab0", "DOWN", "absent")
+ip("link", "add", "fab1", "type", "dummy")
+ip("link", "set", "fab1", "up")
+ip("addr", "replace", address, "dev", "fab1")
+end_ns = clock_ns()
+if end_ns <= start_ns:
+    raise ValueError("monotonic clock did not advance")
+recovered, route_recovered = observe("fab1", "UP", "present:fab1")
+
+observed_at = datetime.datetime.now(datetime.timezone.utc)
+receipt = {
+    "schema_version": "measurement-receipt/v1",
+    "source": "frr-fabric (quay.io/frrouting/frr:10.7.1 iproute2 link-down fault injection)",
+    "as_of": observed_at.date().isoformat(),
+    "observed_at_utc": observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+    "cluster_id": cluster_id,
+    "run_id": run_id,
+    "challenge": challenge,
+    "evidence_class": "EMULATED-MEASURED",
+    "measurement_scope": "observed_link_flap_command_duration_only",
+    "fault_action": "ip link set fab0 down -> hot-swap fab1 up",
+    "observed_state_before": before,
+    "observed_state_fault": fault,
+    "observed_state_recovered": recovered,
+    "observed_route_before": route_before,
+    "observed_route_fault": route_fault,
+    "observed_route_recovered": route_recovered,
+    "measurement_clock": "time.monotonic_ns",
+    "observed_start_ns": start_ns,
+    "observed_end_ns": end_ns,
+    "observed_duration_seconds": (end_ns - start_ns) / 1_000_000_000,
 }
-JSON
-mv "${RECEIPT}.tmp" "${RECEIPT}"
+path = Path(receipt_file)
+path.parent.mkdir(parents=True, exist_ok=True)
+tmp = path.with_name(f".{path.name}.{run_id}.tmp")
+with tmp.open("x", encoding="utf-8") as output:
+    json.dump(receipt, output, allow_nan=False, indent=2)
+    output.write("\n")
+tmp.replace(path)
+PY
 echo "Wrote J4 FRR fault receipt: ${RECEIPT}"
 cat "${RECEIPT}"
 if [ "${HOLD_SECONDS}" -gt 0 ]; then

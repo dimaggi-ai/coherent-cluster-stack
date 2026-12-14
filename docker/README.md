@@ -60,10 +60,11 @@ To prevent stale manual receipts (e.g. dated `2026-01-01`), replays, and startup
    - `m2-telemetry` is mounted read-write on `frr-fabric` and `:ro` on `coherent-stack`.
 5. **Strict receipt verification (`verify_fault_receipt`):** `coherent-stack` verifies all of the following before accepting a receipt:
    - Regular non-symlink file, non-empty, bounded size (`<= 65536` bytes), strict UTF-8 JSON with no duplicate keys and no `NaN`/`Infinity`/overflow non-finite values.
-   - Exact schema (`measurement-receipt/v1`), evidence class (`EMULATED-MEASURED`), origin (`source`, `cluster_id`, `fault_action`), and observed `UP -> DOWN -> UP` transition.
+   - Exact schema (`measurement-receipt/v1`), evidence class (`EMULATED-MEASURED`), origin (`source`, `cluster_id`, `fault_action`) and scope (`observed_link_flap_command_duration_only`).
+   - The links must transition `UP -> DOWN -> UP`, and the route to `10.250.0.0/24` must transition `present:fab0 -> absent -> present:fab1`.
    - Constant-time match against the harness's in-memory `challenge` and `run_id`.
    - Strict ISO-8601 UTC `observed_at_utc` consistent with `as_of`, non-future relative to verification UTC time (and optional `reference_date`), not predating harness `run_started_at`, and within `max_receipt_age_seconds` (default `120s`).
-   - Finite positive `observed_duration_seconds` within `max_receipt_age_seconds`.
+   - With `measurement_clock` set to `time.monotonic_ns`, the integer readings must satisfy `0 <= observed_start_ns < observed_end_ns < 2**63`. The duration in seconds must equal `(observed_end_ns - observed_start_ns) / 1_000_000_000` and stay within `max_receipt_age_seconds`.
    - Single-use consumption via `ReceiptReplayGuard` (rejects replayed `challenge`, `run_id`, or canonical receipt digest).
 6. **Cleanup:** `coherent-stack` removes the challenge file on exit (including `SIGTERM`) so stale challenges are not left on reused volumes.
 
@@ -85,5 +86,24 @@ Only the container-observed `iproute2` link-flap command duration can carry `EMU
 - **What this enforces:** Prevents accidental stale/manual receipts, cross-run and same-challenge replays, missing/malformed/nonfinite/future receipts, pre-challenge compose write races, and over-promotion of simulated recovery to `EMULATED-MEASURED`.
 - **Co-located Docker trust boundary (not hardware attestation):** The per-run `challenge` is a plaintext nonce shared over a local Docker volume without TPM/TEE attestation, signed container identities, or mTLS. A privileged host process or user with direct access to the Docker volumes during an active run window can read the challenge file and craft a matching receipt.
 - **In-process replay guard:** `ReceiptReplayGuard` tracks consumed receipts in process memory; cross-process/cross-run replay protection relies on fresh 256-bit per-run challenges and UTC run-window checks.
-- **Emulation scope, not physical fabric recovery:** `frr_j4_fault.sh` toggles Linux `dummy` interfaces (`fab0` -> `fab1`) via `iproute2` inside `quay.io/frrouting/frr:10.7.1`. `observed_duration_seconds` measures container kernel command-execution latency only—not hardware switch BGP/ECMP convergence, RDMA/NVLink failover, checkpoint reload, or production 512-GPU training recovery.
+- **Measurement limits.** This emulation provides no evidence of hardware switch convergence, RDMA or NVLink failover, checkpoint reload or production training recovery.
 - **Shared host UTC clock assumption:** Both containers run on the same Docker host kernel clock; distributed cross-host clock skew is out of scope for M2 local emulation.
+
+## What the J4 timer includes
+
+[S] The [FRR script](frr_j4_fault.sh) uses one Python 3 process inside the
+container. It verifies the primary dummy link and route before timing. It
+starts the monotonic clock immediately before bringing `fab0` down and
+stops it after assigning the address on `fab1`. The interval includes the
+`ip` processes, the intervening check for loss of the route, and creation
+and activation of the replacement link. Python startup and the final check
+for the restored route fall outside the interval. Each `ip` command has a
+two-second timeout. A failed command, unexpected transition or clock that
+fails to advance prevents receipt creation.
+
+[S] The [verifier](../src/coherent_cluster_stack/m2_harness.py) now refuses
+older receipts without clock readings, including those that substituted a
+fixed 1 ms when the clock failed to advance. A measured 1 ms remains valid
+when both readings support it. Keep historical evidence and run a fresh
+challenge to obtain a new receipt. The [offline tests](../tests/test_m2_docker_harness.py)
+use mocked command output and clock readings.

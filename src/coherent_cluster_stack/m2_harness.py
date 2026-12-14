@@ -16,7 +16,8 @@ Evidence class rules (4-F1, 4-F2, 4-F6):
   3. Expected origin (`source`, `cluster_id`, `fault_action`, `evidence_class`, UP->DOWN->UP),
   4. Real UTC timestamp (`observed_at_utc`, consistent `as_of`) within the harness run window,
      non-future, and within bounded max age,
-  5. Finite positive `observed_duration_seconds` within the age bound.
+  5. The exact link-flap scope and fab0 route loss followed by restoration on fab1,
+  6. A positive duration matching both monotonic readings within the age bound.
 - Simulated 512-GPU cluster hot-swap cutover and 1800s recovery remain strictly SIMULATED on J4,
   Tool Guard audit records, and the overall M2 report.
 
@@ -61,6 +62,7 @@ EXPECTED_FAULT_SOURCE = "frr-fabric (quay.io/frrouting/frr:10.7.1 iproute2 link-
 EXPECTED_CLUSTER_ID = "island-a"
 EXPECTED_FAULT_ACTION = "ip link set fab0 down -> hot-swap fab1 up"
 EXPECTED_RECEIPT_EVIDENCE_CLASS = "EMULATED-MEASURED"
+EXPECTED_MEASUREMENT_SCOPE = "observed_link_flap_command_duration_only"
 DEFAULT_MAX_RECEIPT_AGE_SECONDS = 120.0
 MAX_RECEIPT_BYTES = 65536
 
@@ -334,11 +336,27 @@ def verify_fault_receipt(
             f"{doc.get('observed_state_before')}->{doc.get('observed_state_fault')}->{doc.get('observed_state_recovered')}",
         )
 
+    if doc.get("measurement_scope") != EXPECTED_MEASUREMENT_SCOPE:
+        return (None, "unexpected_measurement_scope")
+    routes = (doc.get("observed_route_before"), doc.get("observed_route_fault"), doc.get("observed_route_recovered"))
+    if routes != ("present:fab0", "absent", "present:fab1"):
+        return (None, "invalid_observed_route_transition")
+
     dur = doc.get("observed_duration_seconds")
-    if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur) or dur <= 0.0:
+    if type(dur) not in (int, float) or dur <= 0 or (isinstance(dur, float) and not math.isfinite(dur)):
         return (None, f"invalid_observed_duration_seconds:{dur!r}")
-    if float(dur) > float(max_receipt_age_seconds):
+    if dur > max_receipt_age_seconds:
         return (None, f"observed_duration_exceeds_age_bound:{dur!r}>{max_receipt_age_seconds}")
+
+    # Older receipts could contain a fixed 1 ms fallback even when the clock
+    # never advanced. Require the original ticks, including for a real 1 ms run.
+    if doc.get("measurement_clock") != "time.monotonic_ns":
+        return (None, "unexpected_measurement_clock")
+    start_ns, end_ns = doc.get("observed_start_ns"), doc.get("observed_end_ns")
+    if type(start_ns) is not int or type(end_ns) is not int or not 0 <= start_ns < end_ns < 2**63:
+        return (None, "invalid_monotonic_interval")
+    if dur != (end_ns - start_ns) / 1_000_000_000:
+        return (None, "observed_duration_mismatch")
 
     guard = replay_guard if replay_guard is not None else _DEFAULT_REPLAY_GUARD
     canonical_receipt = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -493,7 +511,7 @@ def run_m2_journeys(
 
     planning = run_planner_checks(stack_plan)
     wall_s = time.monotonic() - t_wall_start
-    emulated_s = round(float(verified_receipt["observed_duration_seconds"]), 6) if verified_receipt else None
+    emulated_s = verified_receipt["observed_duration_seconds"] if verified_receipt else None
 
     j3_passed = j3_report["outcome"] == "refused" and "Multi-site" in str(j3_report.get("refusal_reason", ""))
     j4_cutover_ok = (
@@ -517,7 +535,7 @@ def run_m2_journeys(
             "wall_clock_evidence_class": "SIMULATED",
             "emulated_time_seconds": emulated_s,
             "emulated_time_evidence_class": observed_link_flap_ev_class,
-            "emulated_time_scope": "observed_link_flap_command_duration_only",
+            "emulated_time_scope": EXPECTED_MEASUREMENT_SCOPE,
             "simulator_time_seconds": 1800.0 if j4_cutover_ok else 172800.0,
             "simulator_time_evidence_class": "SIMULATED",
         },
