@@ -7,3 +7,9 @@ scrape_configs:
       - targets: ["coherent-stack:9400"]
         labels:
           harness: "m2-docker"
+
+  - job_name: "coherent-cluster-m3-serving"
+    static_configs:
+      - targets: ["m3-serving:9401"]
+        labels:
+          harness: "m3-serving"

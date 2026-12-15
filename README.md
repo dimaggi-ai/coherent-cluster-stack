@@ -49,6 +49,27 @@ Every milestone is measured against the frozen scorecard in [`scorecard/README.m
 | **J1** | Qualified single-site coherent cluster (`nvidia_hgx_h200_sxm`, 1,024 GPUs) | All 10 stages execute; emits decision report with `useful_accelerator_hours`, `cost_per_useful_accel_hour_usd`, and `tpm_at_slo` | **PASS (`SIMULATED`)** |
 | **J2** | Unqualified cluster (missing/undated fabric or multi-site claim) | Refused fail-closed at Stage 3 (`fabric_qualification`) before placement or serving | **PASS (`SIMULATED`)** |
 
+## M3 serving and dispatch (J5)
+
+[S] Run `make m3-demo` offline. The [J5 runner](src/coherent_cluster_stack/m3_serving_dispatch.py)
+times four local CPU probes. Each receipt records its own UTC completion
+time (`observed_at`), date (`as_of`), source, cluster, run ID, token count
+and elapsed milliseconds. The report records the end of the probe batch.
+An explicit J5 `as_of` changes the fabric evaluation date only. A backend
+`generate(as_of=...)` checks that date against the UTC clock. The HTTP
+completion endpoint rejects caller dates. The fleet projection stays
+`SIMULATED` with separate model and datasheet dates.
+
+[S] Only built-in backends with complete observations can establish readiness.
+An injected clock or custom backend produces a `SIMULATED` probe summary
+with no measurement receipts. See the [offline tests](tests/test_m3_serving_dispatch.py)
+for UTC rollover, invalid dates, simulated responses and recovery.
+
+[J] Treat the HTTP adapter as a client benchmark against a trusted endpoint.
+Its rate uses server-reported completion counts and local elapsed time.
+Server timing metrics require a matching receipt. These checks cannot
+authenticate a third-party server or establish accelerator throughput.
+
 ## Evidence Labels
 
 Every numeric value emitted by this repository carries one of four explicit evidence classes and a dated provenance record:
