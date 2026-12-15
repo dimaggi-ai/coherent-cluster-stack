@@ -8,7 +8,15 @@ exports its own `coherent_cluster_journey_pass` gauge, labelled `SIMULATED`.
 
 ### Planner checks
 
-[S] The inputs come from the public decision fields of
+[S] J4 uses the [public training inputs](https://github.com/dimaggi-ai/coherent-cluster-stack/blob/5ea0f9cb0b357e9ae45c8e01d2fb48dc8fb5b366/scorecard/scenarios/J4.json)
+dated 2026-12-11. The planner receives a copy. The harness checks the original
+demand against fabric bandwidth, scale-up and checkpoint requirements. It
+counts spares only on the island hosting the full 512-accelerator job. The
+job plus reserve must fit within 520 accelerators. Tool Guard denies cutover
+if fewer than eight spares qualify. A failed plan sets the J4 gauge to zero
+and leaves the other journey checks running.
+
+[S] The J8, J9 and J10 inputs come from the public decision fields of
 [the v1.1 scenarios at eefd391](https://github.com/dimaggi-ai/coherent-cluster-stack/tree/eefd391f61338c5b21b800d19a6a31e4fdad5bc9/scorecard/scenarios).
 The [tests](../tests/test_m2_planner_checks.py) pin each projection with SHA-256
 over compact JSON with sorted keys. The projection includes `scenario_version`,
@@ -64,7 +72,7 @@ To prevent stale manual receipts (e.g. dated `2026-01-01`), replays, and startup
    - The links must transition `UP -> DOWN -> UP`, and the route to `10.250.0.0/24` must transition `present:fab0 -> absent -> present:fab1`.
    - Constant-time match against the harness's in-memory `challenge` and `run_id`.
    - Strict ISO-8601 UTC `observed_at_utc` consistent with `as_of`, non-future relative to verification UTC time (and optional `reference_date`), not predating harness `run_started_at`, and within `max_receipt_age_seconds` (default `120s`).
-   - With `measurement_clock` set to `time.monotonic_ns`, the integer readings must satisfy `0 <= observed_start_ns < observed_end_ns < 2**63`. The duration in seconds must equal `(observed_end_ns - observed_start_ns) / 1_000_000_000` and stay within `max_receipt_age_seconds`.
+   - With `measurement_clock` set to `time.monotonic_ns`, the integer readings must satisfy `0 <= observed_start_ns < observed_end_ns < 2**63`. The duration in seconds must equal `(observed_end_ns - observed_start_ns) / 1_000_000_000` and stay within `max_receipt_age_seconds`. The duration must also fit between challenge issuance and both the observation and the verification. The verifier allows less than one unit of truncation at each timestamp's precision. For example, a receipt observed at 1.000 s can support a 1.0005 s command if verification was late enough, but cannot support a 1.001 s command.
    - Single-use consumption via `ReceiptReplayGuard` (rejects replayed `challenge`, `run_id`, or canonical receipt digest).
 6. **Cleanup:** `coherent-stack` removes the challenge file on exit (including `SIGTERM`) so stale challenges are not left on reused volumes.
 
@@ -92,7 +100,9 @@ Only the container-observed `iproute2` link-flap command duration can carry `EMU
 ## What the J4 timer includes
 
 [S] The [FRR script](frr_j4_fault.sh) uses one Python 3 process inside the
-container. It verifies the primary dummy link and route before timing. It
+container. This exercises Linux dummy links and a directly connected route.
+The harness does not run a leaf-spine topology, BGP or ECMP.
+It verifies the primary dummy link and route before timing. It
 starts the monotonic clock immediately before bringing `fab0` down and
 stops it after assigning the address on `fab1`. The interval includes the
 `ip` processes, the intervening check for loss of the route, and creation
