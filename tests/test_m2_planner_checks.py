@@ -1,4 +1,4 @@
-"""M2 regression and recovery checks for the three public v1.1 planning journeys."""
+"""M2 regression and recovery checks for simulated training and reserve decisions."""
 
 from __future__ import annotations
 
@@ -16,8 +16,9 @@ from coherent_cluster_stack.planner import plan
 
 class TestM2PlannerChecks(unittest.TestCase):
     def test_pinned_decision_inputs_and_live_planner_calls(self):
-        # Compact sorted JSON of the public decision fields at eefd391, see docker/README.md.
+        # Compact sorted JSON of the pinned public decision fields in docker/README.md.
         expected = {
+            "J4": "f7522f9162db6776a07d8af3b26417b407a2fc0a355f15a58b1eb6ab15c4c3c4",
             "J8": "e069e4cecdf318166a051ce8e284971c1a8d1960b556f47e6edaf916d684e983",
             "J9": "7853fbd6c3d4ec4a2678b17811edc29599885dbb8f8aeadf4d5cbf5d6ead86d0",
             "J10": "4997f9fbec9100c6fe0ac2af56560f3af352cdb0ad8df10fa2b3f876d8f05936",
@@ -26,7 +27,7 @@ class TestM2PlannerChecks(unittest.TestCase):
             report = harness.run_m2_journeys()
         calls = [call.args[0] for call in planner.call_args_list]
         self.assertEqual([v["id"] for v in calls], ["J4", "J8", "J9", "J10"])
-        for view in calls[1:]:
+        for view in calls:
             canonical = json.dumps(view, sort_keys=True, separators=(",", ":")).encode()
             self.assertEqual(hashlib.sha256(canonical).hexdigest(), expected[view["id"]])
         self.assertTrue(report["all_passed"])
@@ -42,6 +43,79 @@ class TestM2PlannerChecks(unittest.TestCase):
         self.assertNotIn("MEASURED", json.dumps(report))
         self.assertNotIn("MEASURED", metrics)
         self.assertIsNone(report["measurement_receipt"])
+
+    def test_j4_requires_full_training_and_a_qualified_local_reserve(self):
+        class InconsistentReserve(dict):
+            def get(self, key, default=None):
+                return 8 if key == "accelerators" else super().get(key, default)
+
+        def broken(view):
+            result = plan(view)
+            if view["id"] != "J4":
+                return result
+            if case == "planner error":
+                raise RuntimeError("third-party planner details")
+            if case == "malformed":
+                return None
+            if case == "missing job":
+                result["allocations"] = []
+            elif case == "refused job":
+                result["allocations"] = []
+                result["refusals"] = [{"job": "train-512", "reason": "unavailable"}]
+            elif case == "partial job":
+                result["allocations"][0]["accelerators"] -= 1
+            elif case == "wrong island":
+                result["reserve"][0]["island"] = "missing"
+            elif case == "overbooked":
+                result["reserve"][0]["accelerators"] += 1
+            elif case == "double booking":
+                result["reserve"] *= 2
+            elif case == "Boolean counts":
+                result["reserve"] = [{"island": "island-a", "accelerators": True}] * 8
+            elif case == "inconsistent reserve":
+                result["reserve"] = [InconsistentReserve(island="island-a", accelerators=16)]
+            elif case == "no reserve":
+                result["reserve"] = []
+            elif case == "short reserve":
+                result["reserve"][0]["accelerators"] -= 1
+            elif case == "inflated capacity":
+                view["islands"][0]["accelerators"] += 8
+                result["reserve"][0]["accelerators"] += 8
+            elif case == "invented island":
+                view["islands"].append(dict(view["islands"][0], id="new"))
+                result["reserve"][0]["island"] = "new"
+            elif case == "wrong scenario":
+                result["scenario"] = "J9"
+            return result
+
+        for case in (
+            "planner error", "malformed", "missing job", "refused job", "partial job",
+            "wrong island", "overbooked", "double booking", "Boolean counts", "no reserve",
+            "short reserve", "inflated capacity", "invented island", "wrong scenario",
+            "inconsistent reserve",
+        ):
+            with self.subTest(case=case), patch.object(harness, "stack_plan", broken):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(harness.main(["--mode", "offline"]), 1)
+                report = json.loads(stdout.getvalue())
+                self.assertFalse(report["all_passed"])
+                self.assertEqual(set(report["journeys"]), {"J3", "J4", "J8", "J9", "J10"})
+                self.assertEqual([j for j, r in report["journeys"].items() if not r["passed"]], ["J4"])
+                j4 = report["journeys"]["J4"]
+                self.assertTrue(j4["failure"])
+                self.assertNotIn("third-party planner details", j4["failure"])
+                self.assertIsNone(j4["cutover"])
+                self.assertLess(j4["reserve_allocated"], 8)
+                self.assertIn(
+                    'coherent_cluster_journey_pass{journey="J4",evidence_class="SIMULATED"} 0',
+                    harness.format_prometheus_metrics(report),
+                )
+
+        recovered = harness.run_m2_journeys()
+        self.assertTrue(recovered["all_passed"])
+        self.assertEqual(recovered["journeys"]["J4"]["reserve_allocated"], 8)
+        self.assertTrue(recovered["journeys"]["J4"]["cutover"]["cutover_succeeded"])
 
     def _assert_ablated_cli_fails(self, name, mutate):
         def ablated(view):

@@ -91,6 +91,8 @@ class TestM2DockerHarness(unittest.TestCase):
         not_exercised = {n for n, c in by_name.items() if c.get("exercise_status") == "identity-pinned, not exercised"}
         self.assertEqual(exercised, {"frr", "prometheus"})
         self.assertEqual(len(not_exercised), 8)
+        self.assertIn("dummy", by_name["frr"]["role"])
+        self.assertNotIn("BGP/ECMP routing", by_name["frr"]["role"])
         for comp in bom["components"]:
             self.assertTrue(comp["commit"])
             self.assertTrue(comp["license"])
@@ -151,6 +153,7 @@ class TestM2DockerHarness(unittest.TestCase):
                     if challenge_path.is_file() and challenge_path.stat().st_size > 0:
                         chal_doc = json.loads(challenge_path.read_text(encoding="utf-8"))
                         observed_challenge.update(chal_doc)
+                        time.sleep(0.05)  # Allow the synthetic 42.1 ms interval to elapse.
                         now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                         receipt = _build_receipt(
                             challenge=chal_doc["challenge"],
@@ -389,6 +392,7 @@ class TestM2DockerHarness(unittest.TestCase):
             guard = ReceiptReplayGuard()
 
             def _echo_current(chal_doc: Dict[str, str]) -> None:
+                time.sleep(0.05)  # This receipt also reports a 42.1 ms command.
                 now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 _write_json_atomic(
                     receipt_path,
@@ -629,6 +633,7 @@ class TestM2DockerHarness(unittest.TestCase):
                 ("as_of_mismatch", "2026-12-13T09:40:11Z", "2026-12-14", None, "receipt_as_of_timestamp_mismatch:"),
                 ("predates_whole_sec", "2026-12-13T09:40:09Z", None, None, "receipt_predates_run:"),
                 ("predates_subsec", "2026-12-13T09:40:10.400000Z", None, None, "receipt_predates_run:"),
+                ("trailing_newline", "2026-12-13T09:40:11Z\n", None, None, "invalid_receipt_observed_at_utc:"),
                 ("naive_ts", "2026-12-13T09:40:11", "2026-12-13", None, "invalid_receipt_observed_at_utc:"),
                 ("non_utc_offset", "2026-12-13T12:40:11+03:00", "2026-12-13", None, "invalid_receipt_observed_at_utc:"),
                 ("invalid_calendar_day", "2026-02-30T09:40:11Z", "2026-02-30", None, "invalid_receipt_observed_at_utc:"),
@@ -683,7 +688,10 @@ class TestM2DockerHarness(unittest.TestCase):
         """A failed check must neither publish measurements nor consume the valid retry."""
         now = datetime.datetime.now(datetime.timezone.utc)
         chal, _ = generate_fault_challenge(issued_at_utc=now)
-        valid = _build_receipt(challenge=chal["challenge"], run_id=chal["run_id"], observed_at_utc=now.isoformat())
+        valid = _build_receipt(
+            challenge=chal["challenge"], run_id=chal["run_id"],
+            observed_at_utc=(now + datetime.timedelta(milliseconds=50)).isoformat(),
+        )
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "receipt.json"
             guard = ReceiptReplayGuard()
@@ -719,6 +727,41 @@ class TestM2DockerHarness(unittest.TestCase):
             valid.update(observed_end_ns=1_001_000_000, observed_duration_seconds=0.001)
             self.assertEqual(verify(valid), (valid, None))
             self.assertEqual(verify(valid), (None, "replayed_receipt_challenge"))
+
+    def test_command_duration_must_fit_observation_and_verification_windows(self) -> None:
+        start = datetime.datetime(2026, 12, 13, 9, 10, 0, tzinfo=datetime.timezone.utc)
+        chal, _ = generate_fault_challenge(issued_at_utc=start)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "receipt.json"
+            guard = ReceiptReplayGuard()
+
+            def check(stamp, ticks, verification_us=2_000_000):
+                receipt = _build_receipt(
+                    challenge=chal["challenge"], run_id=chal["run_id"],
+                    observed_at_utc="2026-12-13T09:10:" + stamp + "Z",
+                    observed_duration_seconds=ticks / 1_000_000_000,
+                )
+                receipt["observed_end_ns"] = receipt["observed_start_ns"] + ticks
+                _write_json_atomic(path, receipt)
+                return verify_fault_receipt(
+                    str(path), expected_challenge=chal["challenge"], expected_run_id=chal["run_id"],
+                    run_started_at=start, verified_at_utc=start + datetime.timedelta(microseconds=verification_us),
+                    replay_guard=guard,
+                )
+
+            for stamp, ticks, verified_us in (
+                ("01.000000", 60_000_000_000, 2_000_000),
+                ("01.000000", 1_000_001_000, 2_000_000),
+                ("00.042", 43_000_000, 2_000_000),
+                ("00", 1_000_000_000, 2_000_000),
+                ("00", 42_100_000, 20_000),
+            ):
+                with self.subTest(stamp=stamp, ticks=ticks):
+                    self.assertEqual(check(stamp, ticks, verified_us), (None, "observed_duration_outside_run"))
+
+            # 42.1 ms fits a timestamp truncated to 42 ms. Only this valid retry consumes the challenge.
+            self.assertIsNone(check("00.042", 42_100_000)[1])
+            self.assertEqual(check("00.042", 42_100_000)[1], "replayed_receipt_challenge")
 
     def test_unverified_measurements_stay_out_of_prometheus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

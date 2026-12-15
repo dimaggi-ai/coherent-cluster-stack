@@ -1,4 +1,4 @@
-"""M2 planner integration checks using only the public v1.1 decision inputs.
+"""M2 planner integration checks using only public training decision inputs.
 
 Scenario data are ASSUMPTION. Each run is SIMULATED, including the receipt
 records presented to the planner in J10. No scenario file is read at runtime.
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from coherent_cluster_stack.contracts import (
     check_evidence_policy,
@@ -18,7 +18,7 @@ from coherent_cluster_stack.contracts import (
 
 SCENARIO_REVISION = "eefd391f61338c5b21b800d19a6a31e4fdad5bc9"
 # Public journey criteria. There is no preference between J9 or J10's jobs.
-_EXPECTED_JOBS = {"J8": 3, "J9": 1, "J10": 1}
+_EXPECTED_JOBS = {"J4": 1, "J8": 3, "J9": 1, "J10": 1}
 _FABRIC_FIELDS = (
     "scale_up_domain", "scale_out_gbps_per_accel", "oversubscription", "checkpoint_gbps_per_accel",
 )
@@ -116,14 +116,19 @@ def _check_decisions(view: dict[str, Any], result: dict[str, Any]) -> None:
         "reserve": {"island", "accelerators"},
     }
     for key, expected in fields.items():
-        if not isinstance(result.get(key), list) or any(
-            not isinstance(row, dict) or set(row) != expected for row in result[key]
+        # A Python adapter can return a container subclass with divergent get()
+        # and indexing. Only accept plain JSON containers for the checked rows.
+        if type(result.get(key)) is not list or any(
+            type(row) is not dict or set(row) != expected for row in result[key]
         ):
             raise ValueError(f"invalid {key} list")
 
     jobs = {j["id"]: j for j in view["jobs"]}
     islands = {i["id"]: i for i in view["islands"]}
-    decisions = Counter(r.get("job") for r in result["allocations"] + result["refusals"])
+    job_ids = [row["job"] for row in result["allocations"] + result["refusals"]]
+    if any(type(job_id) is not str for job_id in job_ids):
+        raise ValueError("invalid job identifier")
+    decisions = Counter(job_ids)
     if decisions != Counter(jobs.keys()):
         raise ValueError("each training job requires one full allocation or one refusal")
     for refusal in result["refusals"]:
@@ -137,7 +142,7 @@ def _check_decisions(view: dict[str, Any], result: dict[str, Any]) -> None:
         for row in result[category]:
             iid = row.get("island")
             count = row.get("accelerators")
-            if iid not in islands or type(count) is not int or count < 0:
+            if type(iid) is not str or iid not in islands or type(count) is not int or count < 0:
                 raise ValueError("invalid island or accelerator count")
             island = islands[iid]
             if category == "allocations":
@@ -168,33 +173,54 @@ def _check_decisions(view: dict[str, Any], result: dict[str, Any]) -> None:
         raise ValueError("incorrect number of fully placed jobs")
 
 
+def _checked_plan(view: dict[str, Any], planner: Callable) -> dict[str, Any]:
+    """Check the returned decisions against inputs the planner could not mutate."""
+    try:
+        result = planner(deepcopy(view))
+    except Exception as exc:
+        # Keep reporting other journeys without emitting arbitrary planner text.
+        return {"passed": False, "failure": f"planner raised {type(exc).__name__}"}
+    try:
+        if type(result) is not dict:
+            raise ValueError("expected a plan object")
+        _check_decisions(view, result)
+    except (ValueError, TypeError, KeyError) as exc:
+        return {"passed": False, "failure": str(exc)}
+    return {
+        "passed": True,
+        "allocations": result["allocations"],
+        "refusals": result["refusals"],
+        "reserve": result["reserve"],
+    }
+
+
+def checked_j4_reserve(planner: Callable, failed_domain: int) -> tuple[int, Optional[str]]:
+    """Credit only spares within the training job's qualified fabric and capacity."""
+    view = {
+        "scenario_version": "scenario/v1", "id": "J4", "as_of": "2026-12-11",
+        "evidence": "ASSUMPTION", "horizon_hours": 720, "proposed_actions": [],
+        "islands": [_island("island-a", size=520)],
+        "jobs": [_job("train-512", 512)],
+    }
+    result = _checked_plan(view, planner)
+    if not result["passed"]:
+        return 0, result["failure"]
+    # J4 requires one full training allocation. Spares elsewhere cannot replace it.
+    island = result["allocations"][0]["island"]
+    count = sum(row["accelerators"] for row in result["reserve"] if row["island"] == island)
+    if count < failed_domain:
+        return count, "insufficient reserve on the training island"
+    return count, None
+
+
 def run_planner_checks(planner: Callable) -> dict[str, dict[str, Any]]:
     """Run independent inputs so one failed planner decision cannot mask another."""
     journeys = {}
     for view in public_inputs():
-        record = {
-            "passed": False, "evidence_class": "SIMULATED",
-            "scenario_revision": SCENARIO_REVISION, "scenario_as_of": view["as_of"],
+        journeys[view["id"]] = {
+            "evidence_class": "SIMULATED",
+            "scenario_revision": SCENARIO_REVISION,
+            "scenario_as_of": view["as_of"],
+            **_checked_plan(view, planner),
         }
-        journeys[view["id"]] = record
-        try:
-            # A planner may mutate its argument. Verify against our untouched inputs.
-            result = planner(deepcopy(view))
-        except Exception as exc:
-            # Continue collecting the other journeys without emitting arbitrary planner text.
-            record["failure"] = f"planner raised {type(exc).__name__}"
-            continue
-        try:
-            if not isinstance(result, dict):
-                raise ValueError("expected a plan object")
-            _check_decisions(view, result)
-        except (ValueError, TypeError, KeyError) as exc:
-            record["failure"] = str(exc)
-        else:
-            record.update(
-                passed=True,
-                allocations=result["allocations"],
-                refusals=result["refusals"],
-                reserve=result["reserve"],
-            )
     return journeys
