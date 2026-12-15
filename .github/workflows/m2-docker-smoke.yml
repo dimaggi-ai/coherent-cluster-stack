@@ -15,20 +15,40 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Run M2+M3 Docker Compose harness (FRR live fault + Stack + M3 Serving + Prometheus)
+      - name: Check Docker journey metrics and serving when present
         run: |
           set -euo pipefail
           compose() { docker compose -p "m2-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -f docker/docker-compose.yml "$@"; }
+          check=(python3 docker/check_m2_metrics.py)
+          # M2 alone has none of these. A partial M3 checkout must fail, not skip J5.
+          services=$(compose config --services)
+          m3=0
+          [[ -f src/coherent_cluster_stack/m3_serving_dispatch.py ]] && ((m3+=1))
+          [[ -f tests/test_m3_serving_dispatch.py ]] && ((m3+=1))
+          grep -q '^m3-demo:' Makefile && ((m3+=1))
+          grep -qx 'm3-serving' <<< "$services" && ((m3+=1))
+          case "$m3" in
+            0) ;;
+            4) check+=(--m3) ;;
+            *) echo "Incomplete M3 source, tests, demo target or Compose service" >&2; exit 1 ;;
+          esac
+
           trap 'compose down -v' EXIT
           compose up --build -d
           runner=$(compose ps --all --quiet coherent-stack)
-          serving=$(compose ps --all --quiet m3-serving)
-          timeout 40s python3 docker/check_m2_metrics.py --m3 --capture "$RUNNER_TEMP/scrape.json"
+          test -n "$runner"
+          if ((m3)); then
+            serving=$(compose ps --all --quiet m3-serving)
+            test -n "$serving"
+          fi
+          timeout 40s "${check[@]}" --capture "$RUNNER_TEMP/scrape.json"
           # Wait only for the finite runners. FRR and Prometheus deliberately stay up.
           runner_status=$(timeout 50s docker wait "$runner")
           test "$runner_status" = 0
-          serving_status=$(timeout 15s docker wait "$serving")
-          test "$serving_status" = 0
+          if ((m3)); then
+            serving_status=$(timeout 15s docker wait "$serving")
+            test "$serving_status" = 0
+          fi
           # Python can buffer the runner report until exit.
           docker logs "$runner" > "$RUNNER_TEMP/report.json"
-          python3 docker/check_m2_metrics.py --m3 --verify "$RUNNER_TEMP/scrape.json" --report "$RUNNER_TEMP/report.json"
+          "${check[@]}" --verify "$RUNNER_TEMP/scrape.json" --report "$RUNNER_TEMP/report.json"
