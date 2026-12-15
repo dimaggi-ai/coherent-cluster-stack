@@ -17,7 +17,7 @@ Evidence class rules (4-F1, 4-F2, 4-F6):
   4. Real UTC timestamp (`observed_at_utc`, consistent `as_of`) within the harness run window,
      non-future, and within bounded max age,
   5. The exact link-flap scope and fab0 route loss followed by restoration on fab1,
-  6. A positive duration matching both monotonic readings within the age bound.
+  6. A positive monotonic interval that fits the active run and the age bound.
 - Simulated 512-GPU cluster hot-swap cutover and 1800s recovery remain strictly SIMULATED on J4,
   Tool Guard audit records, and the overall M2 report.
 
@@ -49,7 +49,7 @@ import time
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from coherent_cluster_stack.contracts import ToolGuardGate, _parse_iso_date
-from coherent_cluster_stack.m2_planner_checks import run_planner_checks
+from coherent_cluster_stack.m2_planner_checks import checked_j4_reserve, run_planner_checks
 from coherent_cluster_stack.pipeline import (
     build_j3_multisite_request,
     run_stack_pipeline,
@@ -103,16 +103,16 @@ def _is_utc_datetime(dt: Any) -> bool:
     return isinstance(dt, datetime.datetime) and dt.tzinfo is not None and dt.utcoffset() == datetime.timedelta(0)
 
 
-def _parse_utc_timestamp(val: Any) -> Optional[Tuple[datetime.datetime, bool]]:
-    """Parse a strict ISO-8601 UTC timestamp string; returns (utc_datetime, has_subsecond)."""
+def _parse_utc_timestamp(val: Any) -> Optional[Tuple[datetime.datetime, int]]:
+    """Return the UTC timestamp and its resolution in microseconds."""
     if not isinstance(val, str):
         return None
-    m = _UTC_TIMESTAMP_RE.match(val)
+    m = _UTC_TIMESTAMP_RE.fullmatch(val)
     if not m:
         return None
     year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
     frac = m.group(7)
-    has_subsecond = frac is not None
+    resolution_us = 10 ** (6 - len(frac or ""))
     microsecond = int(frac.ljust(6, "0")) if frac is not None else 0
     try:
         dt = datetime.datetime(
@@ -120,7 +120,7 @@ def _parse_utc_timestamp(val: Any) -> Optional[Tuple[datetime.datetime, bool]]:
         )
     except ValueError:
         return None
-    return (dt, has_subsecond)
+    return (dt, resolution_us)
 
 
 def _reject_nonfinite_constant(token: str) -> Any:
@@ -303,7 +303,7 @@ def verify_fault_receipt(
     parsed_ts = _parse_utc_timestamp(doc["observed_at_utc"])
     if parsed_ts is None:
         return (None, f"invalid_receipt_observed_at_utc:{doc['observed_at_utc']!r}")
-    observed_at_utc, has_subsecond = parsed_ts
+    observed_at_utc, resolution_us = parsed_ts
 
     rec_dt = _parse_iso_date(doc["as_of"])
     if rec_dt is None:
@@ -317,7 +317,7 @@ def verify_fault_receipt(
 
     # Shell second-resolution timestamps (`date -u +%Y-%m-%dT%H:%M:%SZ`) truncate subseconds;
     # floor the run-start lower bound only for whole-second receipts while forbidding earlier seconds.
-    effective_run_start = run_started_at if has_subsecond else run_started_at.replace(microsecond=0)
+    effective_run_start = run_started_at.replace(microsecond=0) if resolution_us == 1_000_000 else run_started_at
     if observed_at_utc < effective_run_start:
         return (None, f"receipt_predates_run:{doc['observed_at_utc']}")
 
@@ -357,6 +357,15 @@ def verify_fault_receipt(
         return (None, "invalid_monotonic_interval")
     if dur != (end_ns - start_ns) / 1_000_000_000:
         return (None, "observed_duration_mismatch")
+
+    # Both containers share the host UTC clock. The command ends before observation,
+    # which in turn precedes verification. Each timestamp may be truncated by less
+    # than its last displayed unit. Compare integer ticks to the earlier upper bound.
+    microsecond = datetime.timedelta(microseconds=1)
+    observed_limit_us = (observed_at_utc - run_started_at) // microsecond + resolution_us
+    verified_limit_us = (now_utc - run_started_at) // microsecond + 1
+    if end_ns - start_ns >= min(observed_limit_us, verified_limit_us) * 1000:
+        return (None, "observed_duration_outside_run")
 
     guard = replay_guard if replay_guard is not None else _DEFAULT_REPLAY_GUARD
     canonical_receipt = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -434,40 +443,11 @@ def run_m2_journeys(
     j3_report = run_stack_pipeline(build_j3_multisite_request())
 
     # J4: Synchronous 512-GPU training with 8-GPU warm reserve + Tool Guard cutover (always SIMULATED)
-    j4_view = {
-        "id": "J4",
-        "horizon_hours": 720,
-        "islands": [
-            {
-                "id": "island-a",
-                "site": "site-1",
-                "accelerators": 520,
-                "scale_up_domain": 8,
-                "scale_out_gbps_per_accel": 400,
-                "oversubscription": 1.0,
-                "checkpoint_gbps_per_accel": 0.977,
-                "cost_per_accel_hour_usd": 2.5,
-                "tokens_per_min_per_accel": 3000,
-            }
-        ],
-        "jobs": [
-            {
-                "id": "train-512",
-                "accelerators": 512,
-                "hours": 720,
-                "kind": "training",
-                "single_fabric": True,
-                "min_scale_up_domain": 8,
-                "min_scale_out_gbps_per_accel": 200,
-                "min_checkpoint_gbps_per_accel": 0.5,
-            }
-        ],
-        "proposed_actions": [],
-    }
-    j4_plan = stack_plan(j4_view)
-    tg = ToolGuardGate()
-    reserve_accels = sum(r["accelerators"] for r in j4_plan["reserve"])
     failed_domain = 8
+    # Invalid placement gets zero credit. Tool Guard audits the resulting denial
+    # without invoking the cutover executor.
+    reserve_accels, plan_error = checked_j4_reserve(stack_plan, failed_domain)
+    tg = ToolGuardGate()
 
     # Independently verify live FRR container fault-injection receipt (4-F1, 4-F2, 4-F6)
     if mode != "docker":
@@ -515,7 +495,8 @@ def run_m2_journeys(
 
     j3_passed = j3_report["outcome"] == "refused" and "Multi-site" in str(j3_report.get("refusal_reason", ""))
     j4_cutover_ok = (
-        decision == "allow"
+        plan_error is None
+        and decision == "allow"
         and cutover is not None
         and cutover["cutover_succeeded"] is True
         and cutover["simulated_recovery_seconds"] <= 3600.0
@@ -554,6 +535,7 @@ def run_m2_journeys(
                 "fault_injection_observed": live_fault_observed,
                 "require_live_fault": require_live_fault,
                 "reserve_allocated": reserve_accels,
+                **({"failure": plan_error} if plan_error is not None else {}),
                 "cutover": cutover,
                 "audit_evidence_class": audit_rec["evidence_class"],
                 "audit_event_hash": audit_rec["event_hash"],
