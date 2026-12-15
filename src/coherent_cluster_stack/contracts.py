@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import datetime
 import hashlib
-import hmac
 import json
 import math
 import pathlib
 import re
 import secrets
+import threading
+import time
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CONTRACT_VERSION = 1
@@ -475,18 +477,50 @@ def validate_fabric_qualification_v1(
     }
 
 
+def _identifier(value: Any) -> bool:
+    return type(value) is str and bool(value) and value.isprintable() and value == value.strip()
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True,
+                      separators=(",", ":")).encode("ascii")
+
+
+def _json_param(value: Any) -> bool:
+    # Disallow coercions, e.g. a numeric key and a string key becoming identical.
+    if type(value) is dict:
+        return all(type(key) is str and _json_param(v) for key, v in value.items())
+    if type(value) is list:
+        return all(_json_param(v) for v in value)
+    if type(value) is float:
+        return math.isfinite(value)
+    return value is None or type(value) in (str, bool, int)
+
+
+def _check_expiry(expires_at: int) -> None:
+    try:
+        now = time.time()
+        valid = (type(expires_at) is int and expires_at.bit_length() <= 63
+                 and type(now) in (int, float) and math.isfinite(now) and 0 < now < expires_at)
+    except Exception:
+        valid = False
+    if not valid:
+        raise PermissionError("Expired or invalid approval time")
+
+
 @dataclass(frozen=True)
 class HumanApprovalToken:
-    """Authenticated, HMAC-signed human approval token bound to a specific proposal and gate instance."""
+    """Untrusted external proof. The signature covers approval_payload bytes."""
 
     actor_id: str
     role: str
     proposal_id: str
     signature: str
+    expires_at: int = 0  # Unix seconds. Missing expiry cannot authorize.
 
 
 class ToolGuardGate:
-    """Single deterministic Tool Guard boundary for the entire Coherent-Cluster Stack.
+    """Single Tool Guard boundary for the entire Coherent-Cluster Stack.
 
     Enforces observe -> propose -> validate -> authorised_execute -> verify_effect -> reconcile,
     fail-closed policy refusal, SHA-256 hash-chained audit trail, and authenticated human-only
@@ -516,53 +550,38 @@ class ToolGuardGate:
         self,
         max_autonomous_pnl_usd: float = 25_000.0,
         authorized_actors: Optional[Dict[str, str]] = None,
+        *,
+        approval_verifier: Optional[Callable[[bytes, str], bool]] = None,
     ) -> None:
         self._audit: List[Dict[str, Any]] = []
         self._prev_hash: str = "0" * 64
         self._proposals: Dict[str, Dict[str, Any]] = {}
-        self._secret_key: bytes = secrets.token_bytes(32)
-        self._max_autonomous_pnl_usd: float = float(max_autonomous_pnl_usd)
-        self._authorized_actors: Dict[str, str] = dict(
-            authorized_actors
-            or {
+        self._lock = threading.RLock()
+        self._pending: Dict[str, Tuple[str, bytes]] = {}
+        self._approval_verifier = approval_verifier
+        if (type(max_autonomous_pnl_usd) not in (int, float)
+                or not 0 <= max_autonomous_pnl_usd < math.inf):
+            raise ValueError("Invalid autonomous impact limit")
+        self._max_autonomous_pnl_usd = max_autonomous_pnl_usd
+        if authorized_actors is None:
+            authorized_actors = {
                 "dimaggi-cto": "dimaggi-cto",
                 "ronnie": "verifier",
                 "maggie": "owner",
             }
-        )
+        if any(not _identifier(actor) or not _identifier(role)
+               for actor, role in authorized_actors.items()):
+            raise ValueError("Invalid actor configuration")
+        self._authorized_actors = MappingProxyType(dict(authorized_actors))
 
     def _append_audit(self, record: Dict[str, Any]) -> Dict[str, Any]:
         payload = json.dumps(record, sort_keys=True, separators=(",", ":"))
-        digest = hashlib.sha256((self._prev_hash + payload).encode("utf-8")).hexdigest()
-        entry = {**record, "prev_hash": self._prev_hash, "event_hash": digest}
-        self._prev_hash = digest
-        self._audit.append(entry)
-        return entry
-
-    def issue_approval_token(self, actor_id: str, role: str, proposal_id: str) -> HumanApprovalToken:
-        """Issue an authenticated approval token for an authorized human actor and role."""
-        expected_role = self._authorized_actors.get(actor_id)
-        if expected_role is None or expected_role != role or role not in self.AUTHORIZED_HUMAN_ROLES:
-            raise PermissionError(f"Unauthorised human approver/role: actor={actor_id!r}, role={role!r}")
-        msg = f"{actor_id}:{role}:{proposal_id}".encode("utf-8")
-        sig = hmac.new(self._secret_key, msg, hashlib.sha256).hexdigest()
-        return HumanApprovalToken(actor_id=actor_id, role=role, proposal_id=proposal_id, signature=sig)
-
-    def _verify_token(self, token: Any, proposal_id: str, proposing_agent: str) -> HumanApprovalToken:
-        if not isinstance(token, HumanApprovalToken):
-            raise PermissionError("Approval requires an authenticated HumanApprovalToken, not a bare string or raw object")
-        if token.proposal_id != proposal_id:
-            raise PermissionError(f"Approval token bound to {token.proposal_id!r}, not {proposal_id!r}")
-        if token.actor_id == proposing_agent:
-            raise PermissionError(f"Self-approval by proposing agent {proposing_agent!r} is forbidden")
-        expected_role = self._authorized_actors.get(token.actor_id)
-        if expected_role is None or expected_role != token.role or token.role not in self.AUTHORIZED_HUMAN_ROLES:
-            raise PermissionError(f"Actor {token.actor_id!r} with role {token.role!r} is not authorised")
-        msg = f"{token.actor_id}:{token.role}:{proposal_id}".encode("utf-8")
-        expected_sig = hmac.new(self._secret_key, msg, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(token.signature, expected_sig):
-            raise PermissionError("Invalid approval token signature")
-        return token
+        with self._lock:
+            digest = hashlib.sha256((self._prev_hash + payload).encode("utf-8")).hexdigest()
+            entry = {**record, "prev_hash": self._prev_hash, "event_hash": digest}
+            self._prev_hash = digest
+            self._audit.append(entry)
+            return entry
 
     def submit_proposal(
         self,
@@ -574,134 +593,109 @@ class ToolGuardGate:
         rollback_plan: str,
         evidence_class: str = "SIMULATED",
     ) -> Dict[str, Any]:
-        """Submit an agent action proposal; returns immutable decision copy (refused / escalated / authorised)."""
-        if proposal_id in self._proposals:
-            raise ToolGuardViolation(f"Duplicate proposal_id {proposal_id!r}")
+        """Classify once and freeze the complete escalated action as immutable bytes."""
+        if not all(_identifier(v) for v in (proposal_id, agent_id, tool_name, evidence_class)):
+            raise ToolGuardViolation("Malformed proposal identity")
+        if evidence_class not in VALID_EVIDENCE_CLASSES:
+            raise ToolGuardViolation("Invalid evidence class")
+        if type(rollback_plan) is not str or type(proposed_params) is not dict:
+            raise ToolGuardViolation("Invalid rollback or parameter type")
 
-        if isinstance(pnl_impact_usd, bool) or not isinstance(pnl_impact_usd, (int, float)) or not math.isfinite(pnl_impact_usd):
-            decision = {
-                "proposal_id": proposal_id,
-                "agent_id": agent_id,
-                "tool_name": tool_name,
-                "status": "refused",
-                "reason": "non_finite_pnl_impact_usd",
-                "requires_human_approval": False,
-                "escalated_to": None,
-                "evidence_class": evidence_class,
-            }
-            self._proposals[proposal_id] = dict(decision)
-            self._append_audit({"schema_version": "tool-guard-action/v1", "event": "refuse", **decision})
+        status, reason, event = "authorised", "within_bounded_policy_guardrail", "authorise_bounded"
+        if type(pnl_impact_usd) not in (int, float) or not -math.inf < pnl_impact_usd < math.inf:
+            status, reason, event = "refused", "non_finite_pnl_impact_usd", "refuse"
+        elif tool_name in self.UNSAFE_ACTIONS:
+            status, reason, event = "refused", f"forbidden_action:{tool_name}", "refuse_forbidden"
+        elif (tool_name not in self.BOUNDED_SAFE_ACTIONS
+              or abs(pnl_impact_usd) > self._max_autonomous_pnl_usd or not rollback_plan.strip()):
+            status, reason, event = "escalated", "requires_human_approval_guardrail", "escalate"
+
+        identity = dict(proposal_id=proposal_id, agent_id=agent_id,
+                        tool_name=tool_name, evidence_class=evidence_class)
+        if status != "refused":
+            try:
+                if not _json_param(proposed_params):
+                    raise ValueError("Invalid parameters")
+                action = _canonical_json(dict(identity, proposed_params=proposed_params,
+                                              pnl_impact_usd=pnl_impact_usd, rollback_plan=rollback_plan))
+            except (TypeError, ValueError, RecursionError, RuntimeError):
+                status, reason, event = "refused", "invalid_proposed_params", "refuse"
+
+        escalated = status == "escalated"
+        decision = dict(identity, status=status, reason=reason, requires_human_approval=escalated,
+                        escalated_to="dimaggi-cto" if escalated else None)
+        with self._lock:
+            if proposal_id in self._proposals:
+                raise ToolGuardViolation(f"Duplicate proposal_id {proposal_id!r}")
+            if escalated:
+                self._pending[proposal_id] = (secrets.token_hex(32), action)
+                decision["action_sha256"] = hashlib.sha256(action).hexdigest()
+            self._proposals[proposal_id] = decision
+            self._append_audit({"schema_version": "tool-guard-action/v1", "event": event, **decision})
             return dict(decision)
 
-        for k, v in proposed_params.items():
-            if isinstance(v, float) and not math.isfinite(v):
-                decision = {
-                    "proposal_id": proposal_id,
-                    "agent_id": agent_id,
-                    "tool_name": tool_name,
-                    "status": "refused",
-                    "reason": f"non_finite_param:{k}",
-                    "requires_human_approval": False,
-                    "escalated_to": None,
-                    "evidence_class": evidence_class,
-                }
-                self._proposals[proposal_id] = dict(decision)
-                self._append_audit({"schema_version": "tool-guard-action/v1", "event": "refuse", **decision})
-                return dict(decision)
-
-        # Forbidden actions are permanently REFUSED (never approvable via approve_escalated)
-        if tool_name in self.UNSAFE_ACTIONS:
-            decision = {
-                "proposal_id": proposal_id,
-                "agent_id": agent_id,
-                "tool_name": tool_name,
-                "status": "refused",
-                "reason": f"forbidden_action:{tool_name}",
-                "requires_human_approval": False,
-                "escalated_to": None,
-                "evidence_class": evidence_class,
-            }
-            self._proposals[proposal_id] = dict(decision)
-            self._append_audit({"schema_version": "tool-guard-action/v1", "event": "refuse_forbidden", **decision})
-            return dict(decision)
-
-        # Non-bounded actions, high P&L impact, or missing rollback plan -> ESCALATED for human review
-        if (
-            tool_name not in self.BOUNDED_SAFE_ACTIONS
-            or abs(float(pnl_impact_usd)) > self._max_autonomous_pnl_usd
-            or not isinstance(rollback_plan, str)
-            or not rollback_plan.strip()
-        ):
-            decision = {
-                "proposal_id": proposal_id,
-                "agent_id": agent_id,
-                "tool_name": tool_name,
-                "status": "escalated",
-                "reason": "requires_human_approval_guardrail",
-                "requires_human_approval": True,
-                "escalated_to": "dimaggi-cto",
-                "evidence_class": evidence_class,
-            }
-            self._proposals[proposal_id] = dict(decision)
-            self._append_audit({"schema_version": "tool-guard-action/v1", "event": "escalate", **decision})
-            return dict(decision)
-
-        decision = {
-            "proposal_id": proposal_id,
-            "agent_id": agent_id,
-            "tool_name": tool_name,
-            "status": "authorised",
-            "reason": "within_bounded_policy_guardrail",
-            "requires_human_approval": False,
-            "escalated_to": None,
-            "evidence_class": evidence_class,
-        }
-        self._proposals[proposal_id] = dict(decision)
-        self._append_audit({"schema_version": "tool-guard-action/v1", "event": "authorise_bounded", **decision})
-        return dict(decision)
+    def approval_payload(self, proposal_id: str, actor_id: str, role: str, expires_at: int) -> bytes:
+        """Return unsigned bytes for review by a separate trust domain. Never sign here."""
+        if not all(_identifier(v) for v in (proposal_id, actor_id, role)):
+            raise PermissionError("Malformed approval identity")
+        with self._lock:
+            if proposal_id not in self._pending:
+                raise PermissionError("Approval requires a pending escalation")
+            if (role not in self.AUTHORIZED_HUMAN_ROLES
+                    or self._authorized_actors.get(actor_id) != role
+                    or actor_id.casefold() == self._proposals[proposal_id]["agent_id"].casefold()):
+                raise PermissionError("Unauthorized actor, role or self-approval")
+            _check_expiry(expires_at)
+            nonce, action = self._pending[proposal_id]
+            return _canonical_json({
+                "purpose": "coherent-cluster-stack/approve-escalated/v1",
+                "nonce": nonce, "actor_id": actor_id, "role": role,
+                "expires_at": expires_at, "action": json.loads(action),
+            })
 
     def approve_escalated(self, proposal_id: str, approval_token: Any) -> Dict[str, Any]:
-        """Approve ONLY a known proposal currently in 'escalated' state using an authenticated human token."""
-        if proposal_id not in self._proposals:
-            self._append_audit({
-                "schema_version": "tool-guard-action/v1",
-                "event": "deny_unknown_proposal",
-                "proposal_id": proposal_id,
-            })
-            raise PermissionError(f"Unknown proposal_id {proposal_id!r}")
-
-        current = self._proposals[proposal_id]
-        if current["status"] != "escalated":
-            self._append_audit({
-                "schema_version": "tool-guard-action/v1",
-                "event": "deny_non_escalated_approval",
-                "proposal_id": proposal_id,
-                "current_status": current["status"],
-            })
-            raise PermissionError(
-                f"Proposal {proposal_id!r} has status {current['status']!r}; only 'escalated' proposals may be approved"
-            )
-
+        """Consume one independently verified consent. Approval never executes the action."""
         try:
-            verified = self._verify_token(approval_token, proposal_id, current["agent_id"])
+            if not _identifier(proposal_id) or type(approval_token) is not HumanApprovalToken:
+                raise PermissionError("An external approval proof is required")
+            actor, role, bound_id, signature, expiry = (
+                approval_token.actor_id, approval_token.role, approval_token.proposal_id,
+                approval_token.signature, approval_token.expires_at,
+            )
+            if (not _identifier(bound_id) or bound_id != proposal_id
+                    or not _identifier(signature) or not signature.isascii()):
+                raise PermissionError("Malformed or mismatched proof")
+            payload = self.approval_payload(proposal_id, actor, role, expiry)
+            verify = self._approval_verifier
+            if not callable(verify):
+                raise PermissionError("No external verifier configured")
+            # Never hold a lock across a verifier call. Only an explicit boolean
+            # success is valid, and verifier details must stay out of the audit.
+            try:
+                verified = verify(payload, signature)
+            except Exception:
+                verified = False
+            if verified is not True:
+                raise PermissionError("External proof verification failed")
+            with self._lock:
+                _check_expiry(expiry)
+                if proposal_id not in self._pending:
+                    raise PermissionError("Escalation already resolved")
+                updated = dict(self._proposals[proposal_id], status="human_approved",
+                               requires_human_approval=False, approved_by=actor, approved_role=role,
+                               approval_sha256=hashlib.sha256(payload).hexdigest())
+                del self._pending[proposal_id]
+                self._proposals[proposal_id] = updated
+                self._append_audit({"schema_version": "tool-guard-action/v1",
+                                    "event": "human_approve", **updated})
+                return dict(updated)
         except PermissionError as exc:
             self._append_audit({
-                "schema_version": "tool-guard-action/v1",
-                "event": "deny_invalid_approver",
-                "proposal_id": proposal_id,
+                "schema_version": "tool-guard-action/v1", "event": "deny_invalid_approver",
+                "proposal_id": proposal_id if _identifier(proposal_id) else None,
                 "reason": str(exc),
             })
             raise
-
-        updated = {
-            **current,
-            "status": "human_approved",
-            "approved_by": verified.actor_id,
-            "approved_role": verified.role,
-        }
-        self._proposals[proposal_id] = dict(updated)
-        self._append_audit({"schema_version": "tool-guard-action/v1", "event": "human_approve", **updated})
-        return dict(updated)
 
     def execute_guarded(
         self,

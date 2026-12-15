@@ -83,3 +83,26 @@ Every numeric value emitted by this repository carries one of four explicit evid
 - **M1 Scope:** M1 establishes the typed v1 JSON schemas, pinned component BOM (`bom/components.lock.json`), 10-stage stub chain, Tool Guard boundary, CLI, and MCP tool server with **J1** and **J2** passing on synthetic data (`SIMULATED`).
 - **Open Core Boundary:** Public code calls internal proprietary engines (Token Factory internals, agentic network control internals, decision-report internals) strictly through versioned interfaces with deterministic public stubs.
 - **Not Production Telemetry:** No output in M1 represents live production cluster measurements.
+
+## J7 approval boundary
+
+[S] `make m4-demo` runs a **SIMULATED** sandbox journey. The high-impact
+proposal stays pending external approval. A pass verifies refusal, escalation
+and the effect of a separate bounded action. No human decision is recorded.
+
+[S] The [gate](src/coherent_cluster_stack/contracts.py) has no token issuer.
+With no verifier, escalations stay closed. A trusted host can configure
+`approval_verifier(payload: bytes, signature: str) -> bool` at construction.
+The independent approver must inspect the full action from
+`approval_payload(proposal_id, actor_id, role, expires_at)` and sign exactly
+those bytes. They bind a fresh challenge, actor and role, Unix expiry in
+seconds, proposing agent, proposal ID, tool, parameters, financial impact,
+rollback plan and evidence class. Only a literal boolean success from that
+trusted verifier can consume a pending escalation, once. Recording verified
+consent does not execute the proposed action.
+
+[J] Keep signing, human authentication, verifier selection and clock control
+outside agent authority. This Python model assumes a trusted host. It does
+not isolate hostile code within the host process or supply a deployed identity
+service. The [offline fixture](tests/test_m4_approval.py) uses a separate
+test process and an ephemeral test key.
