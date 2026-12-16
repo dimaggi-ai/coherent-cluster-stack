@@ -51,6 +51,11 @@ warm spares for the full horizon. The planner uses decimal arithmetic and
 rounds each island's two final totals to USD cents once (`ROUND_HALF_UP`).
 Ties favor leasing.
 
+Costs, allocated job hours and the procurement horizon must be finite and
+nonnegative. Residual fractions range from 0 to 1 inclusive. Invalid values
+or arithmetic overflow raise `ValueError`. Plans without procurement terms
+skip these checks.
+
 The frozen [evaluator](scorecard/evaluator.py) compares unrounded binary
 floats, so it can disagree on sub-cent differences. For example, with 224
 active devices, 8 spares, 2,160 hours and a residual fraction of 0.84745,

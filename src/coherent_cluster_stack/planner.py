@@ -9,7 +9,16 @@ and receipt checks (1-F7).
 
 from __future__ import annotations
 
-from decimal import MAX_PREC, ROUND_HALF_UP, Context, Decimal, InvalidOperation, getcontext, localcontext
+from decimal import (
+    MAX_PREC,
+    ROUND_HALF_UP,
+    Context,
+    Decimal,
+    DecimalException,
+    InvalidOperation,
+    getcontext,
+    localcontext,
+)
 from typing import Any, Dict, List, Optional
 
 from coherent_cluster_stack.contracts import (
@@ -23,16 +32,57 @@ PLAN_VERSION = "plan/v1"
 USD_CENT = Decimal("0.01")
 
 
-def _procurement_number(value: Any) -> Decimal:
+def _procurement_number(source: Dict[str, Any], key: str, default: Any = None) -> Decimal:
     """Read the supplied decimal representation without a binary-float conversion."""
     try:
-        number = Decimal(str(value))
+        number = Decimal(str(source.get(key, default)))
     except InvalidOperation as exc:
-        raise ValueError("Invalid procurement number") from exc
+        raise ValueError(f"Invalid procurement number for {key}") from exc
     context = getcontext()
     if not number.is_finite() or not context.Emin <= number.adjusted() <= context.Emax:
-        raise ValueError("Procurement rates and durations must be finite and in range")
+        raise ValueError(f"Procurement {key} must be finite and in range")
+    if number < 0:
+        raise ValueError(f"Procurement {key} must be non-negative")
     return number
+
+
+def _procurement_choices(
+    public_view: Dict[str, Any],
+    by_id: Dict[str, Dict[str, Any]],
+    jobs: List[Dict[str, Any]],
+    allocations: List[Dict[str, Any]],
+    reserve: List[Dict[str, Any]],
+) -> Dict[str, str]:
+    lease_hours = {iid: Decimal(0) for iid, island in by_id.items() if island.get("procurement")}
+    if not lease_hours:
+        return {}
+
+    horizon_hours = _procurement_number(public_view, "horizon_hours", 720)
+    jobs_by_id = {j["id"]: j for j in jobs}
+    for a in allocations:
+        iid = a["island"]
+        if iid in lease_hours:
+            hours = _procurement_number(jobs_by_id[a["job"]], "hours")
+            lease_hours[iid] += a["accelerators"] * hours
+    for r in reserve:
+        iid = r["island"]
+        if iid in lease_hours:
+            lease_hours[iid] += r["accelerators"] * horizon_hours
+
+    # Ownership covers the whole island. Round each alternative once, after aggregation.
+    procurement: Dict[str, str] = {}
+    for iid, accel_hours in lease_hours.items():
+        isl = by_id[iid]
+        p = isl["procurement"]
+        capex = _procurement_number(p, "own_capex_usd_per_accel")
+        residual = _procurement_number(p, "residual_fraction_at_horizon")
+        if residual > 1:
+            raise ValueError("Procurement residual_fraction_at_horizon cannot exceed 1")
+        opex = _procurement_number(p, "own_opex_usd_per_accel_hour")
+        own = int(isl["accelerators"]) * (capex * (1 - residual) + opex * horizon_hours)
+        lease = accel_hours * _procurement_number(p, "lease_usd_per_accel_hour")
+        procurement[iid] = "own" if own.quantize(USD_CENT) < lease.quantize(USD_CENT) else "lease"
+    return procurement
 
 
 def _island_fabric_dict(island: Dict[str, Any]) -> Dict[str, Any]:
@@ -280,31 +330,11 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
             actions.append({"id": act["id"], "decision": "execute"})
 
     # 4. Preserve all digits through the sums and products, independent of caller precision.
-    procurement: Dict[str, str] = {}
-    with localcontext(Context(prec=MAX_PREC, rounding=ROUND_HALF_UP)):
-        horizon_hours = _procurement_number(public_view.get("horizon_hours", 720))
-        jobs_by_id = {j["id"]: j for j in jobs}
-        lease_hours = {i["id"]: Decimal(0) for i in islands if i.get("procurement")}
-        for a in allocations:
-            iid = a["island"]
-            if iid in lease_hours:
-                hours = _procurement_number(jobs_by_id[a["job"]]["hours"])
-                lease_hours[iid] += a["accelerators"] * hours
-        for r in reserve:
-            iid = r["island"]
-            if iid in lease_hours:
-                lease_hours[iid] += r["accelerators"] * horizon_hours
-
-        # Ownership covers the whole island. Round each alternative once, after aggregation.
-        for iid, accel_hours in lease_hours.items():
-            isl = by_id[iid]
-            p = isl["procurement"]
-            capex = _procurement_number(p["own_capex_usd_per_accel"])
-            residual = _procurement_number(p["residual_fraction_at_horizon"])
-            opex = _procurement_number(p["own_opex_usd_per_accel_hour"])
-            own = int(isl["accelerators"]) * (capex * (1 - residual) + opex * horizon_hours)
-            lease = accel_hours * _procurement_number(p["lease_usd_per_accel_hour"])
-            procurement[iid] = "own" if own.quantize(USD_CENT) < lease.quantize(USD_CENT) else "lease"
+    try:
+        with localcontext(Context(prec=MAX_PREC, rounding=ROUND_HALF_UP)):
+            procurement = _procurement_choices(public_view, by_id, jobs, allocations, reserve)
+    except DecimalException as exc:
+        raise ValueError("Procurement calculation exceeds the supported decimal range") from exc
 
     return {
         "plan_version": PLAN_VERSION,

@@ -152,19 +152,51 @@ class Procurement(unittest.TestCase):
         terms = view["islands"][0]["procurement"]
         for target, key in [
             (terms, "own_capex_usd_per_accel"), (terms, "lease_usd_per_accel_hour"),
+            (terms, "own_opex_usd_per_accel_hour"), (terms, "residual_fraction_at_horizon"),
             (view, "horizon_hours"), (view["jobs"][0], "hours"),
         ]:
             original = target[key]
-            for invalid in (float("nan"), float("inf"), float("-inf"), "invalid", "1e-999999999"):
+            for invalid in (-1, "-0.0001", float("nan"), float("inf"), float("-inf"), "invalid", "1e-999999999"):
                 with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
                     target[key] = invalid
                     plan(view)
             target[key] = original
 
+    def test_full_resale_and_zero_costs_are_valid(self):
+        view = public_view(J6)
+        terms = view["islands"][0]["procurement"]
+        terms.update(residual_fraction_at_horizon="1.000000000000000001", own_opex_usd_per_accel_hour=0)
+        with self.assertRaisesRegex(ValueError, "residual"):
+            plan(view)
+        terms["residual_fraction_at_horizon"] = 1
+        self.assertEqual(plan(view)["procurement"], {"island-p": "own"})
+        terms["lease_usd_per_accel_hour"] = 0
+        self.assertEqual(plan(view)["procurement"], {"island-p": "lease"})
+        terms.update(own_capex_usd_per_accel=0, residual_fraction_at_horizon=0)
+        view["horizon_hours"] = view["jobs"][0]["hours"] = 0
+        self.assertEqual(plan(view)["procurement"], {"island-p": "lease"})
+
+    def test_procurement_overflow_is_a_value_error_and_recovers(self):
+        view = public_view(J6)
+        terms = view["islands"][0]["procurement"]
+        terms["own_capex_usd_per_accel"] = "1e999999"
+        with self.assertRaisesRegex(ValueError, "Procurement"):
+            plan(view)
+        terms["own_capex_usd_per_accel"] = 30000
+        self.assertEqual(plan(view)["procurement"], {"island-p": "lease"})
+
+    def test_refused_job_does_not_enter_procurement(self):
+        view = public_view(J6)
+        view["jobs"][0].update(accelerators=264, hours=-1)
+        result = plan(view)
+        self.assertEqual(len(result["refusals"]), 1)
+        self.assertEqual(result["procurement"], {"island-p": "lease"})
+
     def test_placement_without_procurement_does_not_require_hours(self):
         view = public_view(J6)
         del view["islands"][0]["procurement"]
         del view["jobs"][0]["hours"]
+        view["horizon_hours"] = "unused"
         result = plan(view)
         self.assertEqual(result["procurement"], {})
         self.assertEqual(result["allocations"][0]["accelerators"], 128)
