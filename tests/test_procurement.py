@@ -2,6 +2,7 @@
 
 import unittest
 from copy import deepcopy
+from decimal import Inexact, ROUND_DOWN, localcontext
 
 from coherent_cluster_stack.planner import plan
 from scorecard.evaluator import evaluate, public_view
@@ -80,6 +81,85 @@ class Procurement(unittest.TestCase):
             own_capex_usd_per_accel=6, residual_fraction_at_horizon=0.5, own_opex_usd_per_accel_hour=0,
         )
         self.assertEqual(plan(view)["procurement"], {"island-p": "lease"})
+
+    def test_j6_residual_value_tie_and_one_cent_neighbors(self):
+        view = public_view(J6)
+        view["jobs"][0]["accelerators"] = 224
+        terms = view["islands"][0]["procurement"]
+        terms["residual_fraction_at_horizon"] = 0.84745
+        # At 224 active plus 8 spare, both alternatives cost exactly $1,503,360.
+        result = plan(view)
+        self.assertEqual(result["reserve"], [{"island": "island-p", "accelerators": 8}])
+        self.assertEqual(result["procurement"], {"island-p": "lease"})
+
+        # Express the same ownership total as capex alone and vary it by one cent.
+        terms.update(residual_fraction_at_horizon=0, own_opex_usd_per_accel_hour=0)
+        for capex, expected in [(5872.4999609375, "own"), (5872.5000390625, "lease")]:
+            with self.subTest(capex=capex):
+                terms["own_capex_usd_per_accel"] = capex
+                self.assertEqual(plan(view)["procurement"]["island-p"], expected)
+
+    def test_half_cents_round_up_on_each_total(self):
+        view = public_view(J6)
+        view["jobs"][0].update(accelerators=8, hours=1)
+        view["islands"][0]["accelerators"] = 8
+        terms = view["islands"][0]["procurement"]
+        terms.update(residual_fraction_at_horizon=0, own_opex_usd_per_accel_hour=0)
+        for capex, rate, expected in [
+            (0.125, 0.1256125, "lease"),  # $1.0000 and $1.0049 both round to $1.00.
+            (0.125, "0.1256249999999999999999999999999999", "lease"),
+            (0.1256125, 0.125625, "own"),  # $1.0049 vs $1.0050 straddle a half cent.
+            (0.125625, 0.12625, "lease"),  # $1.0050 and $1.0100 both round to $1.01.
+        ]:
+            with self.subTest(capex=capex, rate=rate):
+                terms.update(own_capex_usd_per_accel=capex, lease_usd_per_accel_hour=rate)
+                self.assertEqual(plan(view)["procurement"]["island-p"], expected)
+
+    def test_sum_fractional_jobs_before_rounding(self):
+        view = public_view(J6)
+        view["islands"][0]["accelerators"] = 16
+        view["jobs"][0].update(accelerators=8, hours=0.1)
+        view["jobs"].append({**view["jobs"][0], "id": "second", "hours": 0.3})
+        view["islands"][0]["procurement"].update(
+            own_capex_usd_per_accel=0.0625, residual_fraction_at_horizon=0,
+            own_opex_usd_per_accel_hour=0, lease_usd_per_accel_hour=0.314375,
+        )
+        # $0.2515 + $0.7545 rounds to $1.01, so owning for $1.00 wins.
+        self.assertEqual(plan(view)["procurement"], {"island-p": "own"})
+
+    def test_decimal_durations_ignore_caller_precision_and_rounding(self):
+        view = public_view(J6)
+        view["islands"][0]["accelerators"] = 16
+        view["jobs"][0].update(accelerators=8, hours="0.5")
+        view["islands"][0]["procurement"].update(
+            own_capex_usd_per_accel=0.0625, residual_fraction_at_horizon=0,
+            own_opex_usd_per_accel_hour=0, lease_usd_per_accel_hour=0.08375,
+        )
+        # At one hour the reserve brings the lease total to exactly $1.005.
+        with localcontext() as caller:
+            caller.prec = 3
+            caller.rounding = ROUND_DOWN
+            caller.traps[Inexact] = True
+            view["horizon_hours"] = "0.9999999999999999999999999999999999"
+            self.assertEqual(plan(view)["procurement"]["island-p"], "lease")
+            view["horizon_hours"] = 1
+            self.assertEqual(plan(view)["procurement"]["island-p"], "own")
+            view["jobs"][0]["hours"] = "0.4999999999999999999999999999999999"
+            self.assertEqual(plan(view)["procurement"]["island-p"], "lease")
+
+    def test_invalid_costs_and_durations_are_rejected(self):
+        view = public_view(J6)
+        terms = view["islands"][0]["procurement"]
+        for target, key in [
+            (terms, "own_capex_usd_per_accel"), (terms, "lease_usd_per_accel_hour"),
+            (view, "horizon_hours"), (view["jobs"][0], "hours"),
+        ]:
+            original = target[key]
+            for invalid in (float("nan"), float("inf"), float("-inf"), "invalid", "1e-999999999"):
+                with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                    target[key] = invalid
+                    plan(view)
+            target[key] = original
 
     def test_placement_without_procurement_does_not_require_hours(self):
         view = public_view(J6)

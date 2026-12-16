@@ -47,7 +47,15 @@ Every milestone is measured against the frozen scorecard in [`scorecard/README.m
 The planner compares costs for each island with procurement terms. Ownership
 covers the entire island for the full horizon, including idle capacity, and
 credits resale value. Leasing covers each allocation for its job hours and
-warm spares for the full horizon. Ties favor leasing.
+warm spares for the full horizon. The planner uses decimal arithmetic and
+rounds each island's two final totals to USD cents once (`ROUND_HALF_UP`).
+Ties favor leasing.
+
+The frozen [evaluator](scorecard/evaluator.py) compares unrounded binary
+floats, so it can disagree on sub-cent differences. For example, with 224
+active devices, 8 spares, 2,160 hours and a residual fraction of 0.84745,
+both J6 alternatives cost $1,503,360.00. The planner chooses lease, while
+the evaluator scores ownership as fractionally cheaper.
 
 Run the **SIMULATED** checks offline. They vary the [J6 scenario](scorecard/scenarios/J6.json)
 in memory across 32 job sizes and two durations, plus boundary cases.

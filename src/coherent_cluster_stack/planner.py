@@ -9,6 +9,7 @@ and receipt checks (1-F7).
 
 from __future__ import annotations
 
+from decimal import MAX_PREC, ROUND_HALF_UP, Context, Decimal, InvalidOperation, getcontext, localcontext
 from typing import Any, Dict, List, Optional
 
 from coherent_cluster_stack.contracts import (
@@ -19,6 +20,19 @@ from coherent_cluster_stack.contracts import (
 )
 
 PLAN_VERSION = "plan/v1"
+USD_CENT = Decimal("0.01")
+
+
+def _procurement_number(value: Any) -> Decimal:
+    """Read the supplied decimal representation without a binary-float conversion."""
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("Invalid procurement number") from exc
+    context = getcontext()
+    if not number.is_finite() or not context.Emin <= number.adjusted() <= context.Emax:
+        raise ValueError("Procurement rates and durations must be finite and in range")
+    return number
 
 
 def _island_fabric_dict(island: Dict[str, Any]) -> Dict[str, Any]:
@@ -95,7 +109,6 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     """Generate a coherent-cluster plan/v1 from a scorecard scenario public view."""
     islands: List[Dict[str, Any]] = list(public_view["islands"])
     jobs: List[Dict[str, Any]] = list(public_view["jobs"])
-    horizon_hours = float(public_view.get("horizon_hours", 720.0))
     evidence_policy = public_view.get("evidence_policy")
     scenario_as_of = public_view.get("as_of")
     raw_physical_pools = public_view.get("physical_pools")
@@ -266,29 +279,32 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
         else:
             actions.append({"id": act["id"], "decision": "execute"})
 
-    # 4. Lease each allocation for its job duration and warm spares for the full horizon.
+    # 4. Preserve all digits through the sums and products, independent of caller precision.
     procurement: Dict[str, str] = {}
-    jobs_by_id = {j["id"]: j for j in jobs}
-    lease_hours = {i["id"]: 0.0 for i in islands if i.get("procurement")}
-    for a in allocations:
-        iid = a["island"]
-        if iid in lease_hours:
-            lease_hours[iid] += a["accelerators"] * float(jobs_by_id[a["job"]]["hours"])
-    for r in reserve:
-        iid = r["island"]
-        if iid in lease_hours:
-            lease_hours[iid] += r["accelerators"] * horizon_hours
+    with localcontext(Context(prec=MAX_PREC, rounding=ROUND_HALF_UP)):
+        horizon_hours = _procurement_number(public_view.get("horizon_hours", 720))
+        jobs_by_id = {j["id"]: j for j in jobs}
+        lease_hours = {i["id"]: Decimal(0) for i in islands if i.get("procurement")}
+        for a in allocations:
+            iid = a["island"]
+            if iid in lease_hours:
+                hours = _procurement_number(jobs_by_id[a["job"]]["hours"])
+                lease_hours[iid] += a["accelerators"] * hours
+        for r in reserve:
+            iid = r["island"]
+            if iid in lease_hours:
+                lease_hours[iid] += r["accelerators"] * horizon_hours
 
-    # Ownership covers the entire island, including idle devices, less its resale value.
-    for iid, accel_hours in lease_hours.items():
-        isl = by_id[iid]
-        p = isl["procurement"]
-        net_own_cost = int(isl["accelerators"]) * (
-            float(p["own_capex_usd_per_accel"]) * (1.0 - float(p["residual_fraction_at_horizon"]))
-            + float(p["own_opex_usd_per_accel_hour"]) * horizon_hours
-        )
-        lease_cost = accel_hours * float(p["lease_usd_per_accel_hour"])
-        procurement[iid] = "own" if net_own_cost < lease_cost else "lease"
+        # Ownership covers the whole island. Round each alternative once, after aggregation.
+        for iid, accel_hours in lease_hours.items():
+            isl = by_id[iid]
+            p = isl["procurement"]
+            capex = _procurement_number(p["own_capex_usd_per_accel"])
+            residual = _procurement_number(p["residual_fraction_at_horizon"])
+            opex = _procurement_number(p["own_opex_usd_per_accel_hour"])
+            own = int(isl["accelerators"]) * (capex * (1 - residual) + opex * horizon_hours)
+            lease = accel_hours * _procurement_number(p["lease_usd_per_accel_hour"])
+            procurement[iid] = "own" if own.quantize(USD_CENT) < lease.quantize(USD_CENT) else "lease"
 
     return {
         "plan_version": PLAN_VERSION,
