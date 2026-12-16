@@ -42,6 +42,20 @@ make demo       # Run J1 + J2 + J3 end-to-end chain and emit structured decision
 
 Every milestone is measured against the frozen scorecard in [`scorecard/README.md`](scorecard/README.md) (7 journeys, 6 metrics, naive raw-accelerator baseline, pinned by `scorecard/MANIFEST.sha256`).
 
+## Lease versus own (J6)
+
+The planner compares costs for each island with procurement terms. Ownership
+covers the entire island for the full horizon, including idle capacity, and
+credits resale value. Leasing covers each allocation for its job hours and
+warm spares for the full horizon. Ties favor leasing.
+
+Run the **SIMULATED** checks offline. They vary the [J6 scenario](scorecard/scenarios/J6.json)
+in memory across 32 job sizes and two durations, plus boundary cases.
+
+```bash
+PYTHONPATH=src:. python3 -m unittest discover -s tests -p test_procurement.py -v
+```
+
 ## Current Milestone Status (M1)
 
 | Journey | Scenario | Expected Outcome | Status |

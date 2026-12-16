@@ -266,26 +266,28 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
         else:
             actions.append({"id": act["id"], "decision": "execute"})
 
-    # 4. Horizon-accurate lease-vs-own procurement (accounts for full-island CapEx minus residual value)
+    # 4. Lease each allocation for its job duration and warm spares for the full horizon.
     procurement: Dict[str, str] = {}
-    used_by_island: Dict[str, int] = {i["id"]: 0 for i in islands}
+    jobs_by_id = {j["id"]: j for j in jobs}
+    lease_hours = {i["id"]: 0.0 for i in islands if i.get("procurement")}
     for a in allocations:
-        used_by_island[a["island"]] += int(a["accelerators"])
+        iid = a["island"]
+        if iid in lease_hours:
+            lease_hours[iid] += a["accelerators"] * float(jobs_by_id[a["job"]]["hours"])
     for r in reserve:
-        used_by_island[r["island"]] += int(r["accelerators"])
+        iid = r["island"]
+        if iid in lease_hours:
+            lease_hours[iid] += r["accelerators"] * horizon_hours
 
-    for isl in islands:
-        p = isl.get("procurement")
-        if not p:
-            continue
-        iid = isl["id"]
-        total_accels = int(isl["accelerators"])
-        used_accels = max(1, used_by_island[iid])
-        net_own_cost = (
-            total_accels * float(p["own_capex_usd_per_accel"]) * (1.0 - float(p["residual_fraction_at_horizon"]))
-            + used_accels * float(p["own_opex_usd_per_accel_hour"]) * horizon_hours
+    # Ownership covers the entire island, including idle devices, less its resale value.
+    for iid, accel_hours in lease_hours.items():
+        isl = by_id[iid]
+        p = isl["procurement"]
+        net_own_cost = int(isl["accelerators"]) * (
+            float(p["own_capex_usd_per_accel"]) * (1.0 - float(p["residual_fraction_at_horizon"]))
+            + float(p["own_opex_usd_per_accel_hour"]) * horizon_hours
         )
-        lease_cost = used_accels * float(p["lease_usd_per_accel_hour"]) * horizon_hours
+        lease_cost = accel_hours * float(p["lease_usd_per_accel_hour"])
         procurement[iid] = "own" if net_own_cost < lease_cost else "lease"
 
     return {
