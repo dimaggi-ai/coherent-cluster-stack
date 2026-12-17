@@ -9,6 +9,8 @@ and receipt checks (1-F7).
 
 from __future__ import annotations
 
+import math
+import re
 from decimal import (
     MAX_PREC,
     ROUND_HALF_UP,
@@ -16,7 +18,6 @@ from decimal import (
     Decimal,
     DecimalException,
     InvalidOperation,
-    getcontext,
     localcontext,
 )
 from typing import Any, Dict, List, Optional
@@ -34,16 +35,61 @@ USD_CENT = Decimal("0.01")
 
 def _procurement_number(source: Dict[str, Any], key: str, default: Any = None) -> Decimal:
     """Read the supplied decimal representation without a binary-float conversion."""
+    value = source.get(key, default)
+    if type(value) not in (int, float, Decimal, str) or (
+        isinstance(value, str) and not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?", value)
+    ):
+        raise ValueError(f"Invalid procurement number for {key}")
     try:
-        number = Decimal(str(source.get(key, default)))
+        number = Decimal(str(value))
     except InvalidOperation as exc:
         raise ValueError(f"Invalid procurement number for {key}") from exc
-    context = getcontext()
-    if not number.is_finite() or not context.Emin <= number.adjusted() <= context.Emax:
+    if not number.is_finite():
         raise ValueError(f"Procurement {key} must be finite and in range")
+    if number.is_zero():
+        return Decimal(0)
     if number < 0:
         raise ValueError(f"Procurement {key} must be non-negative")
+    # The frozen raw metric uses binary floats. Reject unrepresentable magnitudes
+    # before expanding very large exponents in the exact invoice calculation.
+    raw = float(number)
+    if not math.isfinite(raw) or not raw:
+        raise ValueError(f"Procurement {key} is outside the raw metric range")
     return number
+
+
+def _validate_procurement_inventory(public_view: Dict[str, Any]) -> None:
+    """Check IDs and device counts before placement converts or indexes them."""
+    if not isinstance(public_view, dict) or not isinstance(public_view.get("islands"), (list, tuple)):
+        raise ValueError("Expected a scenario with a list of islands")
+    islands = public_view["islands"]
+    if not any(isinstance(i, dict) and "procurement" in i for i in islands):
+        return
+    if not isinstance(public_view.get("id"), str) or not public_view["id"].strip():
+        raise ValueError("Missing procurement scenario id")
+    jobs = public_view.get("jobs")
+    if not isinstance(jobs, (list, tuple)):
+        raise ValueError("Expected a list of jobs")
+    for records, kind in ((islands, "island"), (jobs, "job")):
+        seen = set()
+        for record in records:
+            if not isinstance(record, dict):
+                raise ValueError(f"Expected a procurement {kind} object")
+            key = record.get("id")
+            if not isinstance(key, str) or not key.strip() or key in seen:
+                raise ValueError(f"Missing or duplicate procurement {kind} id")
+            seen.add(key)
+            count = record.get("accelerators")
+            if type(count) not in (int, float, Decimal):
+                raise ValueError(f"Invalid {kind} accelerators")
+            n = _procurement_number(record, "accelerators")
+            if not n or n != n.to_integral_value() or n != int(count):
+                raise ValueError(f"Procurement {kind} accelerators must be positive whole numbers")
+    for island in islands:
+        if "procurement" in island:
+            terms = island["procurement"]
+            if not isinstance(terms, dict) or not terms:
+                raise ValueError("Expected a non-empty procurement object")
 
 
 def _procurement_choices(
@@ -53,35 +99,59 @@ def _procurement_choices(
     allocations: List[Dict[str, Any]],
     reserve: List[Dict[str, Any]],
 ) -> Dict[str, str]:
-    lease_hours = {iid: Decimal(0) for iid, island in by_id.items() if island.get("procurement")}
-    if not lease_hours:
+    if not any("procurement" in island for island in by_id.values()):
         return {}
 
+    lease_hours = {iid: Decimal(0) for iid in by_id}
     horizon_hours = _procurement_number(public_view, "horizon_hours", 720)
-    jobs_by_id = {j["id"]: j for j in jobs}
+    # Match the raw evaluator's job order. A sum of floating point products
+    # can round above the single product of capacity and horizon.
+    raw_hours = {iid: 0.0 for iid in by_id}
+    placed: Dict[str, list] = {}
     for a in allocations:
-        iid = a["island"]
-        if iid in lease_hours:
-            hours = _procurement_number(jobs_by_id[a["job"]], "hours")
+        placed.setdefault(a["job"], []).append(a)
+    for job in jobs:
+        for a in placed.get(job["id"], []):
+            iid = a["island"]
+            if "procurement" not in by_id[iid] and "hours" not in job:
+                continue
+            hours = _procurement_number(job, "hours")
+            if hours > horizon_hours:
+                raise ValueError("Procurement job hours exceed the planning horizon")
             lease_hours[iid] += a["accelerators"] * hours
+            raw_hours[iid] += a["accelerators"] * float(hours)
     for r in reserve:
         iid = r["island"]
-        if iid in lease_hours:
-            lease_hours[iid] += r["accelerators"] * horizon_hours
+        lease_hours[iid] += r["accelerators"] * horizon_hours
+        raw_hours[iid] += r["accelerators"] * float(horizon_hours)
 
     # Ownership covers the whole island. Round each alternative once, after aggregation.
     procurement: Dict[str, str] = {}
+    raw_hours_bound = raw_cost_bound = 0.0
     for iid, accel_hours in lease_hours.items():
         isl = by_id[iid]
+        # Bound full-horizon use even for unused islands and unselected options.
+        # Sum each island's larger alternative to cover mixed contract portfolios.
+        capacity = int(isl["accelerators"])
+        hours_bound = max(capacity * float(horizon_hours), raw_hours[iid])
+        raw_hours_bound += hours_bound
+        if "procurement" not in isl:
+            raw_cost_bound += hours_bound * float(_procurement_number(isl, "cost_per_accel_hour_usd", 2.5))
+            continue
         p = isl["procurement"]
         capex = _procurement_number(p, "own_capex_usd_per_accel")
         residual = _procurement_number(p, "residual_fraction_at_horizon")
         if residual > 1:
             raise ValueError("Procurement residual_fraction_at_horizon cannot exceed 1")
         opex = _procurement_number(p, "own_opex_usd_per_accel_hour")
-        own = int(isl["accelerators"]) * (capex * (1 - residual) + opex * horizon_hours)
-        lease = accel_hours * _procurement_number(p, "lease_usd_per_accel_hour")
+        rate = _procurement_number(p, "lease_usd_per_accel_hour")
+        raw_own = capacity * (float(capex) * (1 - float(residual)) + float(opex) * float(horizon_hours))
+        raw_cost_bound += max(raw_own, hours_bound * float(rate))
+        own = capacity * (capex * (1 - residual) + opex * horizon_hours)
+        lease = accel_hours * rate
         procurement[iid] = "own" if own.quantize(USD_CENT) < lease.quantize(USD_CENT) else "lease"
+    if not math.isfinite(raw_hours_bound) or not math.isfinite(raw_cost_bound):
+        raise ValueError("Procurement hours or contract costs exceed the raw metric range")
     return procurement
 
 
@@ -157,6 +227,7 @@ def _qual_refusal_reason(
 
 def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     """Generate a coherent-cluster plan/v1 from a scorecard scenario public view."""
+    _validate_procurement_inventory(public_view)
     islands: List[Dict[str, Any]] = list(public_view["islands"])
     jobs: List[Dict[str, Any]] = list(public_view["jobs"])
     evidence_policy = public_view.get("evidence_policy")

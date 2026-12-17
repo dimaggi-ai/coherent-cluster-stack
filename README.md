@@ -62,12 +62,44 @@ active devices, 8 spares, 2,160 hours and a residual fraction of 0.84745,
 both J6 alternatives cost $1,503,360.00. The planner chooses lease, while
 the evaluator scores ownership as fractionally cheaper.
 
-Run the **SIMULATED** checks offline. They vary the [J6 scenario](scorecard/scenarios/J6.json)
-in memory across 32 job sizes and two durations, plus boundary cases.
+### Check an original scenario file
+
+From a clone, pass the original UTF-8 JSON file (or `-` for stdin). The
+command verifies the local scorecard manifest and returns the plan and
+unchanged **SIMULATED** result. Exit codes are 0 for a pass, 1 for a scored
+failure and 2 for a rejected input, scorecard or result.
 
 ```bash
-PYTHONPATH=src:. python3 -m unittest discover -s tests -p test_procurement.py -v
+PYTHONPATH=src:. python3 -m coherent_cluster_stack.cli evaluate-j6 scorecard/scenarios/J6.json
+PYTHONPATH=src:. python3 -m unittest discover -s tests -p 'test_procurement*.py' -v
 ```
+
+The Python entry point accepts text or bytes. For either frozen version
+(`scorecard/v1` or `scorecard/v1.1`), put its checkout on the import path
+along with the planner's `src` directory. To supply a separately verified
+`scorecard.evaluator` module, pass it as `evaluator=module`.
+
+```python
+from pathlib import Path
+from coherent_cluster_stack.procurement import evaluate_json
+
+report = evaluate_json(Path("scorecard/scenarios/J6.json").read_bytes())
+print(report["plan"]["procurement"], report["result"]["journey_pass"])
+```
+
+Use JSON numbers for costs and hours, positive whole device counts, unique
+IDs, job durations within the horizon and at least one priced island. Set
+`ground_truth.expect.procurement_min_cost` to `true`. Only the evaluator
+receives ground truth. Hidden fabric changes may affect qualification, but
+hidden prices and capacity overrides are refused.
+
+The reader rejects duplicate keys, nonfinite values and numeric tokens that
+lose digits on conversion. For example, `3.00031249999999999` would become
+`3.0003125`, changing a half-cent decision. An already parsed dictionary
+cannot recover lost digits. The planner checks both contract alternatives
+and their combined range across islands, including full-horizon use. The
+reader also checks the returned metrics and requires one procurement verdict
+per priced island. Invalid scenarios or results raise `ValueError`.
 
 ## Current Milestone Status (M1)
 
