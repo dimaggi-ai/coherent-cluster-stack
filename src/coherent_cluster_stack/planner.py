@@ -345,7 +345,7 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
         if job.get("kind") == "serving":
             candidates.sort(key=lambda i: (_serving_cost_per_rate(i), -_effective_free(i["id"])))
         else:
-            candidates.sort(key=lambda i: (float(i.get("cost_per_accel_hour_usd", 2.5)), -_effective_free(i["id"])))
+            candidates.sort(key=lambda i: (_placement_cost(i), -_effective_free(i["id"])))
 
         mine: List[Dict[str, Any]] = []
         if single_fabric:

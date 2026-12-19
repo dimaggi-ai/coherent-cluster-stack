@@ -208,6 +208,21 @@ class ServingInputs(unittest.TestCase):
         first[COST] = Decimal("0e-999999999")
         self.assertEqual(planner.plan(view)["dispatch"], {"train-128": {"island-p": 1.0}})
 
+    def test_training_compares_exact_prices_before_free_capacity(self):
+        view = evaluator.public_view(J6)
+        first = view["islands"][0]
+        second = {**first, "id": "island-q"}
+        view["islands"].append(second)
+        first["accelerators"] = 512
+        first[COST] = Decimal("2.50000000000000000001")
+        self.assertEqual(planner.plan(view)["allocations"][0]["island"], second["id"])  # default 2.50
+        first[COST] = Decimal("1.00000000000000000001")
+        second[COST] = Decimal("1.0")
+        self.assertEqual(planner.plan(view)["allocations"][0]["island"], second["id"])
+        first[COST] = second[COST]
+        view["islands"].reverse()
+        self.assertEqual(planner.plan(view)["allocations"][0]["island"], first["id"])
+
     def test_free_prices_tie_even_for_different_rates(self):
         case = serving()
         first = case["islands"][0]
