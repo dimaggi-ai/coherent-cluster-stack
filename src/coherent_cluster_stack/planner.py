@@ -226,8 +226,17 @@ def _qual_refusal_reason(
     return f"Insufficient free qualified accelerators for job {job['id']} (need {need})"
 
 
+def _placement_cost(island: dict) -> Decimal:
+    """Validate the ranking price separately from any lease or ownership terms."""
+    key = "cost_per_accel_hour_usd"
+    if key in island and type(island[key]) not in (int, float, Decimal):
+        raise ValueError(f"Expected a finite nonnegative number for {key}")
+    # Bound the magnitude and normalize zeros before building an exact ratio.
+    return _procurement_number(island, key, 2.5)
+
+
 def validate_serving_inputs(islands: list, jobs: list) -> None:
-    """Check serving inputs before sorting jobs or pricing candidate throughput."""
+    """Check placement prices for all jobs and token rates for serving scenarios."""
     def positive(row: dict, key: str) -> None:
         value = row.get(key)
         try:
@@ -238,21 +247,19 @@ def validate_serving_inputs(islands: list, jobs: list) -> None:
         raise ValueError(f"Expected a finite positive number for {key}")
 
     serving = [job for job in jobs if job.get("kind") == "serving"]
-    if serving:
-        for job in serving:
-            if type(job.get("single_fabric", False)) is not bool:
-                raise ValueError("Serving single_fabric must be a boolean")
-            positive(job, "peak_demand_tokens_per_min")
-        for island in islands:
+    for job in serving:
+        if type(job.get("single_fabric", False)) is not bool:
+            raise ValueError("Serving single_fabric must be a boolean")
+        positive(job, "peak_demand_tokens_per_min")
+    for island in islands:
+        _placement_cost(island)
+        if serving:
             positive(island, "tokens_per_min_per_accel")
 
 
 def _serving_cost_per_rate(island: dict) -> Fraction:
     # Compare decimal ratios exactly, even when division would overflow a float.
-    cost = island.get("cost_per_accel_hour_usd", 2.5)
-    if type(cost) not in (int, float):
-        cost = float(cost)
-    return Fraction(str(cost)) / Fraction(str(island["tokens_per_min_per_accel"]))
+    return Fraction(_placement_cost(island)) / Fraction(str(island["tokens_per_min_per_accel"]))
 
 
 def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:

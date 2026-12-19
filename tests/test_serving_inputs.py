@@ -7,6 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+from decimal import Decimal
 from unittest.mock import patch
 
 from coherent_cluster_stack import planner
@@ -17,6 +18,7 @@ from scorecard import evaluator, run
 J6 = next(s for s in run.load_scenarios() if s["id"] == "J6")
 RATE = "tokens_per_min_per_accel"
 PEAK = "peak_demand_tokens_per_min"
+COST = "cost_per_accel_hour_usd"
 
 
 def serving(single=True):
@@ -178,6 +180,44 @@ class ServingInputs(unittest.TestCase):
         for i, value in enumerate((1, 1_000_000_000_000_000_128)):
             case["islands"][i].update(cost_per_accel_hour_usd=value, tokens_per_min_per_accel=value)
         self.assertEqual(evaluate_json(json.dumps(case))["plan"]["dispatch"]["train-128"], {"island-p": 1.0})
+
+    def test_explicit_placement_cost_checked_before_any_job_runs(self):
+        mixed = deepcopy(J6)
+        mixed["jobs"].append({**serving()["jobs"][0], "id": "serve"})
+        for case in (serving(), deepcopy(J6), mixed):
+            island = case["islands"][0]
+            for invalid in (True, False, "0.1", "-1", None, [], {}, -1.5, float("nan"), float("inf")):
+                with self.subTest(jobs=len(case["jobs"]), kind=case["jobs"][0]["kind"], cost=invalid):
+                    island[COST] = invalid
+                    with patch.object(planner, "_island_qualifies_for_job") as qualify:
+                        self.reject_input(case)
+                        qualify.assert_not_called()
+            island[COST] = 0.1
+            self.assertTrue(evaluate_json(json.dumps(case))["result"]["journey_pass"])
+
+    def test_direct_decimal_cost_preserves_digits_and_bounds_exponents(self):
+        view = evaluator.public_view(serving())
+        first = view["islands"][0]
+        first[COST] = Decimal("1.00000000000000000001")
+        view["islands"].append({**first, "id": "cheaper", COST: Decimal("1.0")})
+        self.assertEqual(planner.plan(view)["dispatch"], {"train-128": {"cheaper": 1.0}})
+        for price in ("1e999999999", "1e-999999999", "-1e-999999999", "Infinity", "NaN", "sNaN"):
+            first[COST] = Decimal(price)
+            with self.subTest(price=price), self.assertRaisesRegex(ValueError, COST):
+                planner.plan(view)
+        first[COST] = Decimal("0e-999999999")
+        self.assertEqual(planner.plan(view)["dispatch"], {"train-128": {"island-p": 1.0}})
+
+    def test_free_prices_tie_even_for_different_rates(self):
+        case = serving()
+        first = case["islands"][0]
+        first[COST] = 0
+        first[RATE] = 0.25
+        case["islands"].append({**first, "id": "faster", RATE: 0.9})
+        for _ in range(2):
+            winner = case["islands"][0]["id"]
+            self.assertEqual(evaluate_json(json.dumps(case))["plan"]["dispatch"], {"train-128": {winner: 1.0}})
+            case["islands"].reverse()
 
     def test_aggregate_overflow_refused_before_scoring_and_recovery(self):
         case = serving()

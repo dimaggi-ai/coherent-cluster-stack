@@ -110,10 +110,18 @@ fields require finite, positive JSON numbers. The reader rejects booleans
 and numeric strings. Training-only scenarios need neither field.
 
 For serving placement, the planner divides `cost_per_accel_hour_usd` by
-`tokens_per_min_per_accel`, including rates below one. If the cost field
-is absent, it uses 2.50 USD per accelerator-hour. Lower ratios rank first.
-Ties favor more available capacity, then input order. The planner compares
-leasing and ownership costs separately after placement.
+`tokens_per_min_per_accel`, including rates below one. Every explicit
+placement price must be a finite, nonnegative number, including for
+training jobs and islands with procurement terms. The planner defaults to
+2.50 USD per accelerator-hour when the price is missing. The J6 reader
+requires an explicit price on islands without procurement terms. Lower
+ratios rank first. Zero prices tie even at different token rates. Ties
+favor more available capacity, then input order.
+
+Supply comparable placement prices across islands. The planner compares
+leasing and ownership costs only after placement, so a missing price can
+favor an island with a much more expensive lease. This rule guarantees
+neither minimum total cost nor maximum throughput.
 
 Set `single_fabric` to the boolean `true` to send all traffic to one
 qualifying island. With `false` or the field omitted, the planner splits
