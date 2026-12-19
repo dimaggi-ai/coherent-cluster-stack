@@ -109,11 +109,19 @@ serves traffic, supply `tokens_per_min_per_accel` on every island. Both
 fields require finite, positive JSON numbers. The reader rejects booleans
 and numeric strings. Training-only scenarios need neither field.
 
+For serving placement, the planner divides `cost_per_accel_hour_usd` by
+`tokens_per_min_per_accel`, including rates below one. If the cost field
+is absent, it uses 2.50 USD per accelerator-hour. Lower ratios rank first.
+Ties favor more available capacity, then input order. The planner compares
+leasing and ownership costs separately after placement.
+
 Set `single_fabric` to the boolean `true` to send all traffic to one
 qualifying island. With `false` or the field omitted, the planner splits
 traffic in proportion to the token capacity allocated on each island.
 Refused jobs receive no dispatch. The planner rejects capacity overflow
 and any positive traffic share or assigned demand that rounds to zero.
+Before scoring, it also checks that total serving throughput stays finite
+after capping each allocation's demand at its token capacity.
 
 For example, change the J6 job's `kind` to `"serving"` in a copy and add
 `"peak_demand_tokens_per_min": 350000`. With `single_fabric` still true,

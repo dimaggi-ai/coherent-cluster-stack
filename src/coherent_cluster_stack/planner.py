@@ -20,6 +20,7 @@ from decimal import (
     InvalidOperation,
     localcontext,
 )
+from fractions import Fraction
 from typing import Any, Dict, List, Optional
 
 from coherent_cluster_stack.contracts import (
@@ -246,6 +247,14 @@ def validate_serving_inputs(islands: list, jobs: list) -> None:
             positive(island, "tokens_per_min_per_accel")
 
 
+def _serving_cost_per_rate(island: dict) -> Fraction:
+    # Compare decimal ratios exactly, even when division would overflow a float.
+    cost = island.get("cost_per_accel_hour_usd", 2.5)
+    if type(cost) not in (int, float):
+        cost = float(cost)
+    return Fraction(str(cost)) / Fraction(str(island["tokens_per_min_per_accel"]))
+
+
 def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     """Generate a coherent-cluster plan/v1 from a scorecard scenario public view."""
     _validate_procurement_inventory(public_view)
@@ -309,6 +318,7 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     refusals: List[Dict[str, Any]] = []
     reserve: List[Dict[str, Any]] = []
     dispatch: Dict[str, Dict[str, float]] = {}
+    served_by_job: Dict[str, List[float]] = {}
     training_islands_used: Dict[str, int] = {}
 
     # 1. Place single-fabric jobs first (strictly inside one qualifying coherent fabric)
@@ -326,12 +336,7 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
             and _effective_free(i["id"]) > 0
         ]
         if job.get("kind") == "serving":
-            candidates.sort(
-                key=lambda i: (
-                    float(i.get("cost_per_accel_hour_usd", 2.5)) / max(1.0, float(i["tokens_per_min_per_accel"])),
-                    -_effective_free(i["id"]),
-                )
-            )
+            candidates.sort(key=lambda i: (_serving_cost_per_rate(i), -_effective_free(i["id"])))
         else:
             candidates.sort(key=lambda i: (float(i.get("cost_per_accel_hour_usd", 2.5)), -_effective_free(i["id"])))
 
@@ -409,9 +414,20 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
                 raise ValueError("Serving capacity exceeds the supported range")
             shares = {iid: weight / total for iid, weight in weights.items()}
             peak = float(job["peak_demand_tokens_per_min"])
-            if any(share * peak == 0 for share in shares.values()):
+            served = [min(share * peak, weights[iid]) for iid, share in shares.items()]
+            if 0.0 in served:
                 raise ValueError("Serving dispatch share or assigned demand underflowed")
             dispatch[jid] = shares
+            served_by_job[jid] = served
+
+    # Mirror the raw evaluator's additions in input job order, then allocation
+    # order. Regrouping the terms can change whether a near-limit sum overflows.
+    served_total = 0.0
+    for job in jobs:
+        for amount in served_by_job.get(job["id"], []):
+            served_total += amount
+    if not math.isfinite(served_total):
+        raise ValueError("Aggregate serving throughput exceeds the supported range")
 
     # 2. Allocate hot-swap reserve (1 scale-up domain of warm spares on islands running synchronous training)
     for iid, domain_sz in training_islands_used.items():

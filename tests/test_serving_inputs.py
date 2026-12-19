@@ -2,6 +2,7 @@
 
 import io
 import json
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
@@ -137,3 +138,79 @@ class ServingInputs(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=3) as workers:
             self.assertEqual(list(workers.map(score, [1, 0.25, 1.5])), [128, 32, 128.5])
+
+    def test_cost_per_rate_includes_fractional_and_subnormal_rates(self):
+        for rates, costs, expected in (
+            ((0.25, 0.9), (2.5, 2.5), 1),
+            ((0.5, 0.75), (1, 1.25), 1),
+            ((0.5, 0.75), (1, 2), 0),
+            ((5e-324, 1e-323), (1, 1), 1),
+        ):
+            case = serving()
+            case["jobs"][0][PEAK] = 100
+            first = case["islands"][0]
+            case["islands"].append({**first, "id": "island-q"})
+            for i, island in enumerate(case["islands"]):
+                island[RATE] = rates[i]
+                island["cost_per_accel_hour_usd"] = costs[i]
+            winner = case["islands"][expected]["id"]
+            for reverse in (False, True):
+                with self.subTest(rates=rates, costs=costs, reverse=reverse):
+                    if reverse:
+                        case["islands"].reverse()
+                    report = evaluate_json(json.dumps(case))
+                    self.assertEqual(report["plan"]["dispatch"], {"train-128": {winner: 1.0}})
+                    self.assertEqual(report["result"]["tokens_per_minute_at_slo"], min(100, 128 * rates[expected]))
+
+    def test_equal_ratios_prefer_free_capacity_then_input_order(self):
+        case = serving()
+        first = case["islands"][0]
+        first[RATE] = 0.5  # default hourly cost of 2.5
+        case["islands"].append({**first, "id": "island-q", RATE: 0.25, "cost_per_accel_hour_usd": 1.25})
+        case["jobs"].append({**case["jobs"][0], "id": "serve-2"})
+        for _ in range(2):
+            plan = planner.plan(evaluator.public_view(case))
+            self.assertEqual([a["island"] for a in plan["allocations"]], [i["id"] for i in case["islands"]])
+            case["islands"].reverse()
+
+        # This integer is float-representable, but printing it as a float
+        # changes its decimal digits. Equal costs and rates must still tie.
+        for i, value in enumerate((1, 1_000_000_000_000_000_128)):
+            case["islands"][i].update(cost_per_accel_hour_usd=value, tokens_per_min_per_accel=value)
+        self.assertEqual(evaluate_json(json.dumps(case))["plan"]["dispatch"]["train-128"], {"island-p": 1.0})
+
+    def test_aggregate_overflow_refused_before_scoring_and_recovery(self):
+        case = serving()
+        case["islands"][0][RATE] = 1e306
+        case["jobs"][0][PEAK] = 1e308
+        case["jobs"].append({**case["jobs"][0], "id": "serve-2"})
+        with self.assertRaisesRegex(ValueError, "Aggregate serving"):
+            planner.plan(evaluator.public_view(case))
+        with patch.object(evaluator, "evaluate") as score:
+            with self.assertRaisesRegex(ValueError, "Aggregate serving"):
+                evaluate_json(json.dumps(case), evaluator=evaluator)
+            score.assert_not_called()
+
+        for rate, peak, expected in ((3000, 1e308, 768_000), (1e306, 8.98e307, 1.796e308)):
+            case["islands"][0][RATE] = rate
+            for job in case["jobs"]:
+                job[PEAK] = peak
+            report = evaluate_json(json.dumps(case))
+            self.assertEqual(report["result"]["tokens_per_minute_at_slo"], expected)
+
+    def test_near_limit_additions_follow_job_and_allocation_order(self):
+        # Adding two quarter-ULP loads to the largest float separately is
+        # finite. Combining them first overflows when the large load arrives.
+        case = split()
+        largest = sys.float_info.max
+        case["islands"].append({**case["islands"][0], "id": "large", "accelerators": 128})
+        for island in case["islands"]:
+            island[RATE] = largest / 128
+        small = case["jobs"][0]
+        small[PEAK] = 2.0 ** 970
+        case["jobs"].insert(0, {**small, "id": "large", "single_fabric": True, PEAK: largest})
+        report = evaluate_json(json.dumps(case))
+        self.assertEqual(report["result"]["tokens_per_minute_at_slo"], largest)
+        case["jobs"].reverse()  # Same placement order, different evaluator order.
+        with self.assertRaisesRegex(ValueError, "Aggregate serving"):
+            planner.plan(evaluator.public_view(case))
