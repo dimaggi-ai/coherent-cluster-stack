@@ -225,11 +225,33 @@ def _qual_refusal_reason(
     return f"Insufficient free qualified accelerators for job {job['id']} (need {need})"
 
 
+def validate_serving_inputs(islands: list, jobs: list) -> None:
+    """Check serving inputs before sorting jobs or pricing candidate throughput."""
+    def positive(row: dict, key: str) -> None:
+        value = row.get(key)
+        try:
+            if type(value) in (int, float, Decimal) and 0 < float(value) < math.inf:
+                return
+        except OverflowError:
+            pass
+        raise ValueError(f"Expected a finite positive number for {key}")
+
+    serving = [job for job in jobs if job.get("kind") == "serving"]
+    if serving:
+        for job in serving:
+            if type(job.get("single_fabric", False)) is not bool:
+                raise ValueError("Serving single_fabric must be a boolean")
+            positive(job, "peak_demand_tokens_per_min")
+        for island in islands:
+            positive(island, "tokens_per_min_per_accel")
+
+
 def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     """Generate a coherent-cluster plan/v1 from a scorecard scenario public view."""
     _validate_procurement_inventory(public_view)
     islands: List[Dict[str, Any]] = list(public_view["islands"])
     jobs: List[Dict[str, Any]] = list(public_view["jobs"])
+    validate_serving_inputs(islands, jobs)
     evidence_policy = public_view.get("evidence_policy")
     scenario_as_of = public_view.get("as_of")
     raw_physical_pools = public_view.get("physical_pools")
@@ -289,7 +311,7 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     dispatch: Dict[str, Dict[str, float]] = {}
     training_islands_used: Dict[str, int] = {}
 
-    # 1. Place single-fabric training jobs first (strictly inside one qualifying coherent fabric)
+    # 1. Place single-fabric jobs first (strictly inside one qualifying coherent fabric)
     ordered_jobs = sorted(jobs, key=lambda j: (0 if j.get("single_fabric", False) else 1, -int(j["accelerators"])))
 
     for job in ordered_jobs:
@@ -306,13 +328,14 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
         if job.get("kind") == "serving":
             candidates.sort(
                 key=lambda i: (
-                    float(i.get("cost_per_accel_hour_usd", 2.5)) / max(1.0, float(i.get("tokens_per_min_per_accel", 1.0))),
+                    float(i.get("cost_per_accel_hour_usd", 2.5)) / max(1.0, float(i["tokens_per_min_per_accel"])),
                     -_effective_free(i["id"]),
                 )
             )
         else:
             candidates.sort(key=lambda i: (float(i.get("cost_per_accel_hour_usd", 2.5)), -_effective_free(i["id"])))
 
+        mine: List[Dict[str, Any]] = []
         if single_fabric:
             chosen = next((i for i in candidates if _effective_free(i["id"]) >= need), None)
             if chosen is None:
@@ -331,7 +354,7 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
                 )
                 continue
             iid = chosen["id"]
-            allocations.append({"job": jid, "island": iid, "accelerators": need})
+            mine.append({"job": jid, "island": iid, "accelerators": need})
             _consume(iid, need)
             if job.get("kind") == "training":
                 training_islands_used[iid] = max(training_islands_used.get(iid, 0), int(chosen["scale_up_domain"]))
@@ -351,7 +374,6 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
                 )
                 continue
             rem = need
-            mine: List[Dict[str, Any]] = []
             for cand in candidates:
                 if rem == 0:
                     break
@@ -374,14 +396,22 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
                     }
                 )
                 continue
-            allocations.extend(mine)
-            if job.get("kind") == "serving":
-                weights = {
-                    a["island"]: float(a["accelerators"]) * float(by_id[a["island"]].get("tokens_per_min_per_accel", 1.0))
-                    for a in mine
-                }
-                tot_w = sum(weights.values())
-                dispatch[jid] = {iid: w / tot_w for iid, w in weights.items()}
+
+        # Only fully placed jobs reach dispatch. A single island gets all traffic.
+        allocations.extend(mine)
+        if job.get("kind") == "serving":
+            weights = {
+                a["island"]: a["accelerators"] * float(by_id[a["island"]]["tokens_per_min_per_accel"])
+                for a in mine
+            }
+            total = sum(weights.values())
+            if not math.isfinite(total) or total <= 0:
+                raise ValueError("Serving capacity exceeds the supported range")
+            shares = {iid: weight / total for iid, weight in weights.items()}
+            peak = float(job["peak_demand_tokens_per_min"])
+            if any(share * peak == 0 for share in shares.values()):
+                raise ValueError("Serving dispatch share or assigned demand underflowed")
+            dispatch[jid] = shares
 
     # 2. Allocate hot-swap reserve (1 scale-up domain of warm spares on islands running synchronous training)
     for iid, domain_sz in training_islands_used.items():

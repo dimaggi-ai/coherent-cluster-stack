@@ -72,6 +72,7 @@ failure and 2 for a rejected input, scorecard or result.
 ```bash
 PYTHONPATH=src:. python3 -m coherent_cluster_stack.cli evaluate-j6 scorecard/scenarios/J6.json
 PYTHONPATH=src:. python3 -m unittest discover -s tests -p 'test_procurement*.py' -v
+PYTHONPATH=src:. python3 -m unittest discover -s tests -p 'test_serving_inputs.py' -v
 ```
 
 The Python entry point accepts text or bytes. For either frozen version
@@ -100,6 +101,24 @@ cannot recover lost digits. The planner checks both contract alternatives
 and their combined range across islands, including full-horizon use. The
 reader also checks the returned metrics and requires one procurement verdict
 per priced island. Invalid scenarios or results raise `ValueError`.
+
+### Serving demand in a procurement scenario
+
+For each serving job, supply `peak_demand_tokens_per_min`. When any job
+serves traffic, supply `tokens_per_min_per_accel` on every island. Both
+fields require finite, positive JSON numbers. The reader rejects booleans
+and numeric strings. Training-only scenarios need neither field.
+
+Set `single_fabric` to the boolean `true` to send all traffic to one
+qualifying island. With `false` or the field omitted, the planner splits
+traffic in proportion to the token capacity allocated on each island.
+Refused jobs receive no dispatch. The planner rejects capacity overflow
+and any positive traffic share or assigned demand that rounds to zero.
+
+For example, change the J6 job's `kind` to `"serving"` in a copy and add
+`"peak_demand_tokens_per_min": 350000`. With `single_fabric` still true,
+the **SIMULATED** result routes 100% to `island-p` and serves 350,000
+tokens per minute at the service-level objective.
 
 ## Current Milestone Status (M1)
 

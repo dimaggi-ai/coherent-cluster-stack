@@ -59,6 +59,7 @@ def _validate_scenario(scenario: dict) -> set[str]:
     if not all(isinstance(rows, list) and rows and all(isinstance(x, dict) for x in rows)
                for rows in (islands, jobs)):
         raise ValueError("J6 requires non-empty lists of islands and jobs")
+    planner.validate_serving_inputs(islands, jobs)
     priced = set()
     for island in islands:
         if "procurement" not in island:
