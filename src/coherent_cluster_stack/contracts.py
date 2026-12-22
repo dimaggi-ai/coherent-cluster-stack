@@ -543,6 +543,7 @@ class ToolGuardGate:
         "serve_completion",
         "reclaim_idle_sandbox",
         "emit_capacity_alert",
+        "promote_candidate_hypothesis",
     })
     AUTHORIZED_HUMAN_ROLES = frozenset({"dimaggi-cto", "verifier", "owner"})
 
