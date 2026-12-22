@@ -115,6 +115,62 @@ class TestM5ImprovementLoop(unittest.TestCase):
         self.assertIn("**reverted**", text)
         self.assertIn("SIMULATED", text)
 
+    def test_m5_rejects_invalid_max_consecutive_no_keep(self) -> None:
+        for bad in (0, -1, True, False, 1.5, "3"):
+            with self.subTest(max_consecutive_no_keep=bad):
+                with self.assertRaises(ValueError):
+                    run_bounded_improvement_loop(
+                        max_consecutive_no_keep=bad,  # type: ignore[arg-type]
+                        as_of="2026-12-22",
+                    )
+
+    def test_m5_rejects_invalid_as_of(self) -> None:
+        for bad in ("2026-02-30", "not-a-date", "", "2026-12-2", "2026-12-22T00:00:00", 20261222):
+            with self.subTest(as_of=bad):
+                with self.assertRaises(ValueError):
+                    run_bounded_improvement_loop(as_of=bad)  # type: ignore[arg-type]
+
+    def test_m5_crashing_candidate_planner_is_reverted_cleanly_and_loop_continues(self) -> None:
+        def _runtime_error_planner(_public_view):
+            raise RuntimeError("synthetic planner boom")
+
+        def _invalid_plan_planner(_public_view):
+            # Triggers PlanError inside scorecard.evaluator when contract is violated
+            return {"schema_version": "broken/v0"}
+
+        hyps = [
+            ImprovementHypothesis("H-crash-runtime", "Crashing planner (RuntimeError)", "ref:crash-rt", _runtime_error_planner),
+            ImprovementHypothesis("H-crash-plan", "Malformed plan (PlanError)", "ref:crash-plan", _invalid_plan_planner),
+            ImprovementHypothesis("H-recover-full", "Full planner recovers after crashes", "ref:recover", canonical_plan),
+        ]
+        report = run_bounded_improvement_loop(
+            hypotheses=hyps,
+            max_consecutive_no_keep=3,
+            as_of="2026-12-22",
+        )
+        self.assertTrue(report["passed"])
+        self.assertTrue(report["dod_met"])
+        self.assertTrue(report["audit_chain_valid"])
+        self.assertEqual(report["stop_reason"], "definition_of_done_met")
+        self.assertEqual(report["iterations_executed"], 3)
+        self.assertEqual(report["reverted_count"], 2)
+        self.assertEqual(report["kept_count"], 1)
+
+        rec0, rec1, rec2 = report["iterations"]
+        self.assertEqual(rec0["decision"], "reverted")
+        self.assertEqual(rec0["reason"], "planner_error:RuntimeError")
+        self.assertEqual(rec0["tool_guard_decision"], "allow")
+        self.assertTrue(rec0["audit_event_hash"])
+
+        self.assertEqual(rec1["decision"], "reverted")
+        self.assertEqual(rec1["reason"], "planner_error:PlanError")
+        self.assertEqual(rec1["tool_guard_decision"], "allow")
+
+        self.assertEqual(rec2["decision"], "kept")
+        md = format_improvement_log_rows(report)
+        self.assertIn("planner_error:RuntimeError", md)
+        self.assertIn("planner_error:PlanError", md)
+
 
 if __name__ == "__main__":
     unittest.main()

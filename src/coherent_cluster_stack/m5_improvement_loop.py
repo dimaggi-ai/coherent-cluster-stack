@@ -21,6 +21,7 @@ import copy
 import datetime
 import json
 import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -33,6 +34,18 @@ PlannerFn = Callable[[Dict[str, Any]], Dict[str, Any]]
 
 DEFAULT_MAX_CONSECUTIVE_NO_KEEP = 3
 DOD_MIN_WINS = 4
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _validate_iso_date(value: Any) -> str:
+    """Validate strict ISO calendar date YYYY-MM-DD fail-closed."""
+    if not isinstance(value, str) or not _ISO_DATE_RE.match(value):
+        raise ValueError(f"as_of must be a strict ISO date YYYY-MM-DD (got {value!r})")
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"as_of is not a valid calendar date: {value!r}") from exc
+    return value
 
 
 @dataclass(frozen=True)
@@ -155,10 +168,24 @@ def run_bounded_improvement_loop(
 ) -> Dict[str, Any]:
     """Run the bounded M5 improvement loop against the frozen scorecard.
 
-    Never edits frozen scorecard files; halts on DoD satisfaction or 3 consecutive non-kept iterations.
+    Never edits frozen scorecard files; halts on DoD satisfaction or `max_consecutive_no_keep`
+    consecutive non-kept iterations.
     """
+    if (
+        isinstance(max_consecutive_no_keep, bool)
+        or not isinstance(max_consecutive_no_keep, int)
+        or max_consecutive_no_keep < 1
+    ):
+        raise ValueError(
+            f"max_consecutive_no_keep must be an int >= 1 (got {max_consecutive_no_keep!r})"
+        )
+    run_date = (
+        _validate_iso_date(as_of)
+        if as_of is not None
+        else datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    )
+
     t0 = time.perf_counter()
-    run_date = as_of or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     tg = gate or ToolGuardGate()
 
     # 1. Fail-closed frozen-scorecard integrity check
@@ -197,8 +224,51 @@ def run_bounded_improvement_loop(
             break
 
         before_snap = copy.deepcopy(incumbent)
-        cand_raw = scorer(hyp.planner_fn)
-        cand = _extract_summary(cand_raw)
+        try:
+            cand_raw = scorer(hyp.planner_fn)
+            cand = _extract_summary(cand_raw)
+        except Exception as exc:
+            err_name = type(exc).__name__
+            reason = f"planner_error:{err_name}"
+            tg_decision, _tg_res, tg_rec = tg.execute_guarded(
+                action_id=f"m5-iter-{idx}-{hyp.hypothesis_id}",
+                tool_name="emit_capacity_alert",
+                proposed_params={
+                    "iteration": float(idx),
+                    "wins_delta": 0.0,
+                    "losses_delta": 0.0,
+                    "error_type": err_name,
+                },
+                executor=lambda p: {"ok": True, "promoted": False, "error_type": p["error_type"]},
+                evidence_class="SIMULATED",
+            )
+            consecutive_no_keep += 1
+            records.append({
+                "iteration": idx,
+                "date": run_date,
+                "hypothesis_id": hyp.hypothesis_id,
+                "hypothesis": hyp.description,
+                "change_ref": hyp.change_ref,
+                "before": {
+                    "journeys": f"{before_snap['journeys_passed']}/{before_snap['journeys_total']}",
+                    "wins": before_snap["wins"],
+                    "losses": before_snap["losses"],
+                },
+                "after": {
+                    "journeys": "error",
+                    "wins": 0,
+                    "losses": 0,
+                },
+                "decision": "reverted",
+                "reason": reason,
+                "tool_guard_decision": tg_decision,
+                "audit_event_hash": tg_rec["event_hash"],
+                "evidence_class": "SIMULATED",
+            })
+            if consecutive_no_keep >= max_consecutive_no_keep:
+                stop_reason = "max_consecutive_no_improvement_reached"
+                break
+            continue
 
         # Verify all candidate metric values are finite (fail-closed)
         all_finite = all(
@@ -292,7 +362,11 @@ def format_improvement_log_rows(report: Dict[str, Any]) -> str:
     lines: List[str] = []
     for rec in report.get("iterations", []):
         before_str = f"{rec['before']['journeys']} journeys, {rec['before']['wins']}W/{rec['before']['losses']}L"
-        after_str = f"{rec['after']['journeys']} journeys, {rec['after']['wins']}W/{rec['after']['losses']}L"
+        after_str = (
+            "error"
+            if rec["after"]["journeys"] == "error"
+            else f"{rec['after']['journeys']} journeys, {rec['after']['wins']}W/{rec['after']['losses']}L"
+        )
         lines.append(
             f"| {rec['iteration']} | {rec['date']} | {rec['hypothesis']} (`SIMULATED`) "
             f"| `{rec['change_ref']}` | {before_str} | {after_str} "
