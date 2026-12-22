@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coherent-Cluster Stack — DIMAGGI AI Open Infrastructure Hub</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #121a30;
+      --border: #26355d;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --border: #cbd5e1;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --ok: #059669;
+        --warn: #b45309;
+      }
+      .mark-dark { display: none; }
+      .mark-light { display: inline-block; }
+    }
+    @media (prefers-color-scheme: dark) {
+      .mark-dark { display: inline-block; }
+      .mark-light { display: none; }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    header, main, footer {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 24px 20px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    header img { width: 44px; height: 44px; }
+    h1 { margin: 0; font-size: 1.75rem; }
+    h2 { margin-top: 2rem; font-size: 1.25rem; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    .subtitle { margin: 4px 0 0; color: var(--muted); font-size: 0.95rem; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 20px;
+      margin: 16px 0;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+    }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88rem;
+    }
+    pre {
+      background: #070b16;
+      color: #e2e8f0;
+      padding: 14px 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0;
+      font-size: 0.92rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      color: var(--accent);
+    }
+    .notice {
+      border-left: 4px solid var(--warn);
+      padding: 12px 16px;
+      background: var(--surface);
+      border-radius: 6px;
+      color: var(--muted);
+    }
+    figure { margin: 16px 0; }
+    figure img { width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
+    figcaption { color: var(--muted); font-size: 0.86rem; margin-top: 8px; }
+    a { color: var(--accent); }
+    footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <header>
+    <img class="mark-dark" src="assets/shared-mark-dark.svg" alt="DIMAGGI AI star mark">
+    <img class="mark-light" src="assets/shared-mark-light.svg" alt="DIMAGGI AI star mark">
+    <div>
+      <h1>Coherent-Cluster Stack</h1>
+      <p class="subtitle">Open integration hub for vertically integrated AI infrastructure — Apache-2.0</p>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <p>
+        <strong>Coherent-Cluster Stack</strong> joins demand forecasting, lease-vs-own contracts,
+        <code>fabric-qualification/v1</code>, placement, networking, hot-swap reserve, serving, dispatch,
+        power/cooling, and governed agentic execution into one reproducible CPU-only open digital twin.
+        Capacity is always counted as qualified coherent clusters — never raw accelerator counts.
+      </p>
+    </section>
+
+    <h2>Architecture</h2>
+    <figure>
+      <img src="architecture.svg" alt="Ten-stage Coherent-Cluster Stack architecture diagram">
+      <figcaption>
+        End-to-end 10-stage infrastructure pipeline protected by <code>fabric-qualification/v1</code>,
+        <code>ToolGuardGate</code>, open-source Docker emulation, and a manifest-pinned scorecard.
+      </figcaption>
+    </figure>
+
+    <h2>Run in 60 Seconds (Clean Clone, CPU-Only)</h2>
+    <pre><code>git clone https://github.com/dimaggi-ai/coherent-cluster-stack.git
+cd coherent-cluster-stack
+make lint      # Validate Draft 2020-12 JSON Schemas
+make test      # Run unit, contract conformance (22 rows), and journey tests
+make demo      # Run J1 + J2 + J3 end-to-end decision pipeline (SIMULATED)
+make m2-demo   # Run M2 J3 + J4 offline harness (or docker compose -f docker/docker-compose.yml up --build)
+make m3-demo   # Run M3 J5 CPU serving &amp; dispatch harness
+make m4-demo   # Run M4 J6 lease-vs-own power &amp; J7 Tool Guard loop
+make m5-demo   # Run M5 bounded self-improvement loop against frozen scorecard</code></pre>
+
+    <h2>Scorecard Framework &amp; Publication Policy</h2>
+    <div class="notice">
+      <strong>Public Citation Hold (Draft Site):</strong> Per engineering governance, scorecard pass counts
+      and baseline comparison figures are intentionally held from public pages until frozen scorecard
+      <strong>v1.2</strong> (with held-out scenario variants and an evaluator-side answer key) is accepted.
+      Run <code>make scorecard</code> locally to reproduce the pinned baseline and candidate metrics on your own machine.
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Metric</th>
+          <th>Unit / Direction</th>
+          <th>Evidence Class</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>useful_accelerator_hours</code></td><td>Higher is better (coherent goodput hours)</td><td><span class="pill">SIMULATED</span></td></tr>
+        <tr><td><code>cost_per_useful_accelerator_hour_usd</code></td><td>Lower is better (USD / useful hour)</td><td><span class="pill">SIMULATED</span></td></tr>
+        <tr><td><code>tokens_per_minute_at_slo</code></td><td>Higher is better (qualified serving TPM)</td><td><span class="pill">SIMULATED</span></td></tr>
+        <tr><td><code>recovery_time_hours</code></td><td>Lower is better (hot-swap failover)</td><td><span class="pill">SIMULATED</span></td></tr>
+        <tr><td><code>refused_bad_capacity_rate</code></td><td>Higher is better (fail-closed refusal rate)</td><td><span class="pill">SIMULATED</span></td></tr>
+        <tr><td><code>human_interventions_per_journey</code></td><td>Lower is better without bypassing Tool Guard</td><td><span class="pill">SIMULATED</span></td></tr>
+      </tbody>
+    </table>
+
+    <h2>Evidence Classification</h2>
+    <div class="grid">
+      <div class="card">
+        <span class="pill">EXTERNAL</span>
+        <p>Dated public technical datasheet or published cluster study with exact section/table locator.</p>
+      </div>
+      <div class="card">
+        <span class="pill">ASSUMPTION</span>
+        <p>Explicit engineering or economic modeling parameter with date, source note, and sensitivity range.</p>
+      </div>
+      <div class="card">
+        <span class="pill">SIMULATED</span>
+        <p>Deterministic offline model output; never presented as live production measurement.</p>
+      </div>
+      <div class="card">
+        <span class="pill">EMULATED-MEASURED</span>
+        <p>Observed directly from open-source Docker containers (e.g., FRR link fault receipt, CPU token loop) with dated receipt; never "production".</p>
+      </div>
+    </div>
+
+    <h2>Limits &amp; Open-Core Boundary</h2>
+    <div class="card">
+      <ul>
+        <li>No metric on this site represents live production cluster telemetry.</li>
+        <li>Public repositories hold schemas, simulators, emulation harnesses, and public-data scenarios; proprietary commercial engines plug in behind documented interfaces with deterministic public stubs.</li>
+        <li>GitHub Pages, package registries, and release tags remain draft proposals until explicit owner approval.</li>
+      </ul>
+    </div>
+  </main>
+
+  <footer>
+    <p>DIMAGGI AI — Coherent-Cluster Stack (Draft GitHub Pages Artifact · Apache-2.0)</p>
+  </footer>
+</body>
+</html>
