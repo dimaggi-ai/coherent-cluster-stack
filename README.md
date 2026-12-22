@@ -1,6 +1,7 @@
 # Coherent-Cluster Stack
 
 [![CI](https://github.com/dimaggi-ai/coherent-cluster-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/dimaggi-ai/coherent-cluster-stack/actions/workflows/ci.yml)
+[![Docker Smoke](https://github.com/dimaggi-ai/coherent-cluster-stack/actions/workflows/m2-docker-smoke.yml/badge.svg)](https://github.com/dimaggi-ai/coherent-cluster-stack/actions/workflows/m2-docker-smoke.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 ## What It Is
@@ -25,7 +26,7 @@ Capacity is **always counted as coherent clusters** (`fabric-qualification/v1`),
 ## Who Uses It
 
 - **AI Infrastructure Architects & Capacity Planners** evaluating end-to-end usable compute, fabric bottlenecks, hot-swap reserve sizing, and power/cooling envelopes.
-- **Cluster SRE & Platform Engineers** testing fail-closed refusal of unqualified/multi-site fabrics and governed agentic remediation loops.
+- **Cluster SRE & Platform Engineers** testing fail-closed refusal of unqualified/multi-site fabrics, live container fault recovery, and governed agentic remediation loops.
 
 ## Run in 60 Seconds
 
@@ -33,23 +34,24 @@ Capacity is **always counted as coherent clusters** (`fabric-qualification/v1`),
 git clone https://github.com/dimaggi-ai/coherent-cluster-stack.git
 cd coherent-cluster-stack
 make lint       # Validate all v1 JSON Schemas
-make test       # Run schema, Tool Guard, J1/J2/J3 and frozen scorecard tests
+make test       # Run schema, Contract v1 (22 rows), Tool Guard, and M1-M6 tests
 make scorecard  # Score coherent_cluster_stack.planner:plan against the frozen scorecard
 make demo       # Run J1 + J2 + J3 end-to-end chain and emit structured decision reports
+make m2-demo    # Run M2 J3 + J4 offline harness (live FRR fault: docker compose -f docker/docker-compose.yml up --build)
+make m3-demo    # Run M3 J5 CPU serving & dispatch harness
+make m4-demo    # Run M4 J6 lease-vs-own power & J7 Tool Guard loop
+make m5-demo    # Run M5 bounded self-improvement loop against the frozen scorecard
 ```
 
-## Frozen Scorecard
+## Results Figure
 
-Every milestone is measured against the frozen scorecard in [`scorecard/README.md`](scorecard/README.md) (7 journeys, 6 metrics, naive raw-accelerator baseline, pinned by `scorecard/MANIFEST.sha256`).
+![Coherent-Cluster Stack Architecture](docs/architecture.svg)
 
-## Current Milestone Status (M1)
+- **Frozen Scorecard:** Every milestone is evaluated against [`scorecard/README.md`](scorecard/README.md) (pinned by `scorecard/MANIFEST.sha256`). Public citation of scorecard pass counts is intentionally held until frozen scorecard v1.2 (held-out variants + evaluator-side answer key) is accepted; run `make scorecard` locally to reproduce.
+- **Bounded Improvement Log:** [`IMPROVEMENT_LOG.md`](IMPROVEMENT_LOG.md) records kept and reverted hypotheses (`SIMULATED`).
+- **Draft Site & Release Package:** [`docs/index.html`](docs/index.html), [`CHANGELOG.md`](CHANGELOG.md), and [`docs/VISIBILITY_AND_RELEASE_DRAFT.md`](docs/VISIBILITY_AND_RELEASE_DRAFT.md) (drafts pending owner sign-off).
 
-| Journey | Scenario | Expected Outcome | Status |
-|---|---|---|---|
-| **J1** | Qualified single-site coherent cluster (`nvidia_hgx_h200_sxm`, 1,024 GPUs) | All 10 stages execute; emits decision report with `useful_accelerator_hours`, `cost_per_useful_accel_hour_usd`, and `tpm_at_slo` | **PASS (`SIMULATED`)** |
-| **J2** | Unqualified cluster (missing/undated fabric or multi-site claim) | Refused fail-closed at Stage 3 (`fabric_qualification`) before placement or serving | **PASS (`SIMULATED`)** |
-
-## M3 serving and dispatch (J5)
+### M3 serving and dispatch (J5)
 
 [S] Run `make m3-demo` offline. The [J5 runner](src/coherent_cluster_stack/m3_serving_dispatch.py)
 times four local CPU probes. Each receipt records its own UTC completion
@@ -70,21 +72,7 @@ Its rate uses server-reported completion counts and local elapsed time.
 Server timing metrics require a matching receipt. These checks cannot
 authenticate a third-party server or establish accelerator throughput.
 
-## Evidence Labels
-
-Every numeric value emitted by this repository carries one of four explicit evidence classes and a dated provenance record:
-- **`EXTERNAL`**: Dated public technical specification or published trace with source locator.
-- **`ASSUMPTION`**: Explicit engineering or economic modeling parameter with sensitivity range.
-- **`SIMULATED`**: Offline deterministic model output (current M1 milestone).
-- **`EMULATED-MEASURED`**: Measured on open-source software running in Docker (planned M2–M4; never "production").
-
-## Limits
-
-- **M1 Scope:** M1 establishes the typed v1 JSON schemas, pinned component BOM (`bom/components.lock.json`), 10-stage stub chain, Tool Guard boundary, CLI, and MCP tool server with **J1** and **J2** passing on synthetic data (`SIMULATED`).
-- **Open Core Boundary:** Public code calls internal proprietary engines (Token Factory internals, agentic network control internals, decision-report internals) strictly through versioned interfaces with deterministic public stubs.
-- **Not Production Telemetry:** No output in M1 represents live production cluster measurements.
-
-## J7 approval boundary
+### J7 approval boundary
 
 [S] `make m4-demo` runs a **SIMULATED** sandbox journey. The high-impact
 proposal stays pending external approval. A pass verifies refusal, escalation
@@ -106,3 +94,17 @@ outside agent authority. This Python model assumes a trusted host. It does
 not isolate hostile code within the host process or supply a deployed identity
 service. The [offline fixture](tests/test_m4_approval.py) uses a separate
 test process and an ephemeral test key.
+
+## Evidence Labels
+
+Every numeric value emitted by this repository carries one of four explicit evidence classes and a dated provenance record:
+- **`EXTERNAL`**: Dated public technical specification or published trace with source locator.
+- **`ASSUMPTION`**: Explicit engineering or economic modeling parameter with sensitivity range.
+- **`SIMULATED`**: Offline deterministic model output (never presented as live production evidence).
+- **`EMULATED-MEASURED`**: Measured on open-source software running in Docker with a dated measurement receipt (never "production").
+
+## Limits
+
+- **Open Core Boundary:** Public code calls internal proprietary engines (Token Factory internals, agentic network control internals, decision-report internals) strictly through versioned interfaces with deterministic public stubs.
+- **Not Production Telemetry:** No output in this repository represents live production cluster measurements.
+- **Draft Visibility Artifacts:** GitHub Pages, release tags, and external package registries remain drafts pending explicit owner approval.
