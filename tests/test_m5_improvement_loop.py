@@ -14,11 +14,105 @@ from coherent_cluster_stack.m5_improvement_loop import (
     run_bounded_improvement_loop,
 )
 from coherent_cluster_stack.planner import plan as canonical_plan
+from scorecard.run import score
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class TestM5ImprovementLoop(unittest.TestCase):
+    def test_m5_checks_dispatch_against_last_kept_plan_and_recovers(self) -> None:
+        def dispatch(left):
+            def planner(view):
+                plan = canonical_plan(view)
+                for shares in plan["dispatch"].values():
+                    if len(shares) == 2:
+                        a, b = shares
+                        shares[a], shares[b] = left, 1 - left
+                return plan
+
+            return planner
+
+        # Each split beats the naive baseline. Only the last stays within
+        # the frozen 2% throughput tolerance of the newly kept incumbent.
+        report = run_bounded_improvement_loop([
+            ImprovementHypothesis("fabric", "Fabric only", "ref:1", _partial_fabric_only_planner),
+            ImprovementHypothesis("skew", "Lose J5 and throughput", "ref:2", dispatch(0.80)),
+            ImprovementHypothesis("slo", "Pass J5 but lose throughput", "ref:3", dispatch(0.68)),
+            ImprovementHypothesis("margin", "At tolerance", "ref:4", dispatch(0.6675)),
+        ])
+        self.assertEqual([r["decision"] for r in report["iterations"]], ["kept", "reverted", "reverted", "kept"])
+        first, skew, slo, margin = report["iterations"]
+        self.assertIn("J5", skew["reason"])
+        self.assertIn("tokens_per_minute_at_slo", slo["reason"])
+        self.assertEqual(margin["before"], first["after"])
+        self.assertTrue(report["passed"])
+
+    def test_m5_cannot_swap_passing_journeys_for_more_wins(self) -> None:
+        def no_reserve(view):
+            plan = canonical_plan(view)
+            plan["reserve"] = []
+            return plan
+
+        def deny_actions(view):
+            plan = canonical_plan(view)
+            for action in plan["actions"]:
+                action["decision"] = "deny"
+            return plan
+
+        report = run_bounded_improvement_loop(
+            [ImprovementHypothesis("swap", "Fix J4 but lose J7", "ref:swap", deny_actions)],
+            baseline_planner=no_reserve,
+        )
+        record, = report["iterations"]
+        self.assertEqual(record["before"]["journeys"], record["after"]["journeys"])
+        self.assertGreater(record["after"]["wins"], record["before"]["wins"])
+        self.assertEqual(record["decision"], "reverted")
+        self.assertIn("J7", record["reason"])
+        self.assertEqual(report["starting_baseline"], report["final_incumbent"])
+
+    def test_m5_does_not_consume_hypotheses_after_completion(self) -> None:
+        def queue(include_full=False):
+            if include_full:
+                yield ImprovementHypothesis("full", "Full plan", "ref:full", canonical_plan)
+            self.fail("consumed a hypothesis after completion")
+
+        for hypotheses in ([], queue()):
+            report = run_bounded_improvement_loop(hypotheses, baseline_planner=canonical_plan)
+            self.assertEqual(report["stop_reason"], "definition_of_done_met")
+            self.assertEqual(report["iterations"], [])
+            self.assertTrue(report["passed"])
+
+        report = run_bounded_improvement_loop(queue(include_full=True))
+        self.assertEqual(report["iterations_executed"], 1)
+        self.assertTrue(report["passed"])
+
+    def test_m5_rejects_incomplete_or_inconsistent_scores_and_recovers(self) -> None:
+        for defect in ("missing metric", "duplicate journey", "unknown journey", "bad flag", "wrong count"):
+            with self.subTest(defect=defect):
+                bad = score(canonical_plan)
+                journeys = bad["candidate"]["journeys"]
+                if defect == "missing metric":
+                    bad["candidate"]["metrics"].pop("tokens_per_minute_at_slo")
+                elif defect == "duplicate journey":
+                    journeys[0] = journeys[1]
+                elif defect == "unknown journey":
+                    journeys[0]["scenario"] = "unknown"
+                elif defect == "bad flag":
+                    bad["passed"] = "False"
+                else:
+                    bad["wins"] -= 1
+
+                baseline = run_bounded_improvement_loop([], scorer=lambda fn: bad)
+                self.assertFalse(baseline["passed"])
+                self.assertFalse(baseline["dod_met"])
+                scores = iter([score(_partial_fabric_only_planner), bad, score(canonical_plan)])
+                report = run_bounded_improvement_loop(
+                    [ImprovementHypothesis(i, i, i, canonical_plan) for i in ("bad", "recovery")],
+                    scorer=lambda fn: next(scores),
+                )
+                self.assertEqual([r["decision"] for r in report["iterations"]], ["reverted", "kept"])
+                self.assertTrue(report["passed"])
+
     def test_m5_default_loop_reverts_regression_and_reaches_dod(self) -> None:
         report = run_bounded_improvement_loop(as_of="2026-12-22")
         self.assertTrue(report["passed"])
@@ -75,30 +169,11 @@ class TestM5ImprovementLoop(unittest.TestCase):
         self.assertTrue(report["audit_chain_valid"])
 
     def test_m5_non_finite_candidate_metric_is_refused_and_reverted(self) -> None:
-        def fake_nan_scorer(_fn):
-            return {
-                "wins": 6,
-                "losses": 0,
-                "journeys_passed": 7,
-                "journeys_total": 7,
-                "passed": True,
-                "candidate": {"metrics": {"useful_accelerator_hours": float("nan")}},
-            }
-
-        calls = {"n": 0}
-
         def mixed_scorer(fn):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return {
-                    "wins": 0,
-                    "losses": 0,
-                    "journeys_passed": 0,
-                    "journeys_total": 7,
-                    "passed": False,
-                    "candidate": {"metrics": {"useful_accelerator_hours": 100.0}},
-                }
-            return fake_nan_scorer(fn)
+            result = score(fn)
+            if fn is _noop_reverse_islands_planner:
+                result["candidate"]["metrics"]["useful_accelerator_hours"] = float("nan")
+            return result
 
         report = run_bounded_improvement_loop(
             hypotheses=[ImprovementHypothesis("H-nan", "NaN metric", "ref:nan", _noop_reverse_islands_planner)],
