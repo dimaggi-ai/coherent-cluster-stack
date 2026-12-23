@@ -4,7 +4,7 @@ Enforces the #150 bounded improvement protocol:
 1. Verifies frozen scorecard integrity via `scorecard.run.verify_manifest()` before any run;
    refuses fail-closed if any frozen file has been edited.
 2. Scores against the frozen baseline and checks for regressions against the latest incumbent
-   before requesting promotion through ToolGuardGate.
+   and each metric's best retained value before requesting promotion through ToolGuardGate.
 3. Records every iteration (kept AND reverted/failed hypotheses) deterministically for
    `IMPROVEMENT_LOG.md`.
 4. Halts immediately when either:
@@ -156,6 +156,7 @@ def _is_strictly_better_without_regression(
     incumbent: Dict[str, Any],
     candidate: Dict[str, Any],
     spec: dict,
+    best_metrics: dict,
 ) -> tuple[bool, str]:
     """Return (keep, reason) enforcing zero regression and strict improvement."""
     if candidate["losses"] > incumbent["losses"]:
@@ -173,11 +174,13 @@ def _is_strictly_better_without_regression(
         sid for sid, passed in incumbent["journeys"].items()
         if passed and not candidate["journeys"][sid]
     ]
-    for row in compare(spec, incumbent["metrics"], candidate["metrics"]):
-        if row["verdict"] not in ("win", "tie"):
-            lost.append(row["metric"])
-    if lost:
-        return (False, f"regression: incumbent losses in {', '.join(lost)}")
+    # Ties are not transitive. Small stepwise declines can exceed the original margin.
+    for label, reference in (("incumbent", incumbent["metrics"]), ("best retained values", best_metrics)):
+        for row in compare(spec, reference, candidate["metrics"]):
+            if row["verdict"] not in ("win", "tie"):
+                lost.append(row["metric"])
+        if lost:
+            return (False, f"regression: {', '.join(lost)} worse than {label}")
     if (
         candidate["journeys_passed"] > incumbent["journeys_passed"]
         or candidate["wins"] > incumbent["wins"]
@@ -186,8 +189,10 @@ def _is_strictly_better_without_regression(
         return (
             True,
             f"improved: journeys {incumbent['journeys_passed']}->{candidate['journeys_passed']}, "
-            f"wins {incumbent['wins']}->{candidate['wins']}",
+            f"wins {incumbent['wins']}->{candidate['wins']}, losses {incumbent['losses']}->{candidate['losses']}",
         )
+    if candidate["losses"] < incumbent["losses"]:
+        return (False, f"no_improvement: losses {incumbent['losses']}->{candidate['losses']} alone")
     return (False, "no_improvement: identical wins, losses, and journeys_passed")
 
 
@@ -271,6 +276,7 @@ def run_bounded_improvement_loop(
             "passed": False,
         }
     starting_summary = copy.deepcopy(incumbent)
+    best_metrics = incumbent["metrics"].copy()
 
     records: List[Dict[str, Any]] = []
     consecutive_no_keep = 0
@@ -329,7 +335,7 @@ def run_bounded_improvement_loop(
                 break
             continue
 
-        should_keep, reason = _is_strictly_better_without_regression(before_snap, cand, spec)
+        should_keep, reason = _is_strictly_better_without_regression(before_snap, cand, spec, best_metrics)
 
         # Every promotion decision passes through ToolGuardGate
         tg_decision, tg_res, tg_rec = tg.execute_guarded(
@@ -348,9 +354,15 @@ def run_bounded_improvement_loop(
         kept = should_keep and tg_decision == "allow"
         if kept:
             incumbent = cand
+            for metric in spec["metrics"]:
+                name = metric["id"]
+                better = max if metric["better"] == "higher" else min
+                best_metrics[name] = better(best_metrics[name], cand["metrics"][name])
             consecutive_no_keep = 0
             decision_label = "kept"
         else:
+            if should_keep:
+                reason = f"promotion blocked by Tool Guard ({tg_decision})"
             consecutive_no_keep += 1
             decision_label = "reverted"
 

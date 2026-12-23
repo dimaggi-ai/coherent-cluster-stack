@@ -5,6 +5,7 @@ from __future__ import annotations
 import pathlib
 import unittest
 
+from coherent_cluster_stack.contracts import ToolGuardGate
 from coherent_cluster_stack.m5_improvement_loop import (
     ImprovementHypothesis,
     _noop_reverse_islands_planner,
@@ -19,26 +20,29 @@ from scorecard.run import score
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
+def _dispatch(left, *, omit_reserve=False):
+    def planner(view):
+        plan = canonical_plan(view)
+        if omit_reserve:
+            plan["reserve"] = []
+        for shares in plan["dispatch"].values():
+            if len(shares) == 2:
+                a, b = shares
+                shares[a], shares[b] = left, 1 - left
+        return plan
+
+    return planner
+
+
 class TestM5ImprovementLoop(unittest.TestCase):
     def test_m5_checks_dispatch_against_last_kept_plan_and_recovers(self) -> None:
-        def dispatch(left):
-            def planner(view):
-                plan = canonical_plan(view)
-                for shares in plan["dispatch"].values():
-                    if len(shares) == 2:
-                        a, b = shares
-                        shares[a], shares[b] = left, 1 - left
-                return plan
-
-            return planner
-
         # Each split beats the naive baseline. Only the last stays within
         # the frozen 2% throughput tolerance of the newly kept incumbent.
         report = run_bounded_improvement_loop([
             ImprovementHypothesis("fabric", "Fabric only", "ref:1", _partial_fabric_only_planner),
-            ImprovementHypothesis("skew", "Lose J5 and throughput", "ref:2", dispatch(0.80)),
-            ImprovementHypothesis("slo", "Pass J5 but lose throughput", "ref:3", dispatch(0.68)),
-            ImprovementHypothesis("margin", "At tolerance", "ref:4", dispatch(0.6675)),
+            ImprovementHypothesis("skew", "Lose J5 and throughput", "ref:2", _dispatch(0.80)),
+            ImprovementHypothesis("slo", "Pass J5 but lose throughput", "ref:3", _dispatch(0.68)),
+            ImprovementHypothesis("margin", "At tolerance", "ref:4", _dispatch(0.6675)),
         ])
         self.assertEqual([r["decision"] for r in report["iterations"]], ["kept", "reverted", "reverted", "kept"])
         first, skew, slo, margin = report["iterations"]
@@ -46,6 +50,84 @@ class TestM5ImprovementLoop(unittest.TestCase):
         self.assertIn("tokens_per_minute_at_slo", slo["reason"])
         self.assertEqual(margin["before"], first["after"])
         self.assertTrue(report["passed"])
+
+    def test_m5_rejects_cumulative_drift_from_start_or_later_best(self) -> None:
+        # Both steps are ties versus their predecessor, but the total loss
+        # from 1,650,000 to 1,602,000 tokens/minute exceeds tolerance.
+        steps = [
+            ImprovementHypothesis("first", "Fix J7", "ref:1", _dispatch(0.665, omit_reserve=True)),
+            ImprovementHypothesis("drift", "Fix J4", "ref:2", _dispatch(0.68)),
+            ImprovementHypothesis("recover", "At tolerance", "ref:3", _dispatch(0.6675)),
+        ]
+        for baseline in (_partial_fabric_only_planner, None):
+            with self.subTest(baseline=baseline):
+                start = [] if baseline else [
+                    ImprovementHypothesis("fabric", "Fabric only", "ref:0", _partial_fabric_only_planner)
+                ]
+                report = run_bounded_improvement_loop(start + steps, baseline_planner=baseline)
+                self.assertEqual(
+                    [r["decision"] for r in report["iterations"]],
+                    ["kept"] * len(start) + ["kept", "reverted", "kept"],
+                )
+                self.assertIn("tokens_per_minute_at_slo", report["iterations"][-2]["reason"])
+                self.assertTrue(report["passed"])
+
+    def test_m5_rejects_cumulative_cost_increase_after_a_new_low(self) -> None:
+        def extra_reserve(only_first):
+            def planner(view):
+                plan = canonical_plan(view)
+                if view["id"] == "J1":
+                    plan["reserve"] = [{"island": "island-a", "accelerators": 44}]
+                elif only_first:
+                    plan["reserve"] = []
+                return plan
+
+            return planner
+
+        planners = [_partial_fabric_only_planner, extra_reserve(True), extra_reserve(False), canonical_plan]
+        report = run_bounded_improvement_loop([
+            ImprovementHypothesis(str(i), "Reserve sizing", "ref:reserve", plan) for i, plan in enumerate(planners)
+        ])
+        self.assertEqual([r["decision"] for r in report["iterations"]], ["kept", "kept", "reverted", "kept"])
+        self.assertIn("cost_per_useful_accelerator_hour_usd", report["iterations"][2]["reason"])
+        self.assertTrue(report["passed"])
+
+    def test_m5_guard_rejection_does_not_set_a_new_best(self) -> None:
+        class VerifyAfterFirstAttempt(ToolGuardGate):
+            def execute_guarded(self, **kwargs):
+                return super().execute_guarded(
+                    **kwargs, verifier=lambda result: kwargs["proposed_params"]["iteration"] > 1
+                )
+
+        report = run_bounded_improvement_loop(
+            [
+                ImprovementHypothesis("blocked", "Full throughput", "ref:1", canonical_plan),
+                ImprovementHypothesis("retry", "Within incumbent tolerance", "ref:2", _dispatch(0.68)),
+            ],
+            baseline_planner=_dispatch(0.665, omit_reserve=True),
+            gate=VerifyAfterFirstAttempt(),
+        )
+        blocked, retry = report["iterations"]
+        self.assertEqual(blocked["decision"], "reverted")
+        self.assertIn("escalate", blocked["reason"])
+        self.assertEqual(retry["decision"], "kept")
+        self.assertTrue(report["passed"])
+
+    def test_m5_logs_fewer_losses_without_relaxing_promotion(self) -> None:
+        def extra_intervention(view):
+            plan = _partial_fabric_only_planner(view)
+            for action in plan["actions"]:
+                if action["id"] == "rebalance-ecmp":
+                    action["decision"] = "escalate"
+            return plan
+
+        report = run_bounded_improvement_loop(
+            [ImprovementHypothesis("retry", "Remove extra intervention", "ref:1", _partial_fabric_only_planner)],
+            baseline_planner=extra_intervention,
+        )
+        record, = report["iterations"]
+        self.assertEqual(record["decision"], "reverted")
+        self.assertIn("losses 1->0", record["reason"])
 
     def test_m5_cannot_swap_passing_journeys_for_more_wins(self) -> None:
         def no_reserve(view):
