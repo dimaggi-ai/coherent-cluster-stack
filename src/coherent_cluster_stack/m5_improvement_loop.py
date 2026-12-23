@@ -3,8 +3,8 @@
 Enforces the #150 bounded improvement protocol:
 1. Verifies frozen scorecard integrity via `scorecard.run.verify_manifest()` before any run;
    refuses fail-closed if any frozen file has been edited.
-2. Evaluates each candidate hypothesis against the frozen baseline (`scorecard.run.score`),
-   keeping a candidate ONLY when it meets tolerances without regression and passes ToolGuardGate.
+2. Scores against the frozen baseline and checks for regressions against the latest incumbent
+   and each metric's best retained value before requesting promotion through ToolGuardGate.
 3. Records every iteration (kept AND reverted/failed hypotheses) deterministically for
    `IMPROVEMENT_LOG.md`.
 4. Halts immediately when either:
@@ -24,11 +24,13 @@ import math
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from coherent_cluster_stack.contracts import ToolGuardGate
 from coherent_cluster_stack.planner import plan as canonical_plan
-from scorecard.run import score as run_scorecard, verify_manifest
+from scorecard import baseline_naive
+from scorecard.evaluator import compare
+from scorecard.run import HERE as SCORECARD_DIR, score as run_scorecard, verify_manifest
 
 PlannerFn = Callable[[Dict[str, Any]], Dict[str, Any]]
 
@@ -109,20 +111,49 @@ def default_m5_hypotheses() -> List[ImprovementHypothesis]:
     ]
 
 
-def _extract_summary(score_result: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "wins": int(score_result["wins"]),
-        "losses": int(score_result["losses"]),
-        "journeys_passed": int(score_result["journeys_passed"]),
-        "journeys_total": int(score_result["journeys_total"]),
-        "passed": bool(score_result["passed"]),
-        "metrics": dict(score_result["candidate"]["metrics"]),
+def _extract_summary(score_result: dict, spec: dict, naive: dict) -> tuple[Optional[dict], str]:
+    """Return a validated summary or a fixed refusal code safe for the audit log."""
+    candidate = score_result.get("candidate") if isinstance(score_result, dict) else None
+    if not isinstance(candidate, dict):
+        return None, "invalid_candidate_score"
+    metrics = candidate.get("metrics")
+    if not isinstance(metrics, dict):
+        return None, "incomparable_metrics"
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in metrics.values()):
+        return None, "non_finite_metric_refused"
+    if metrics.keys() != {m["id"] for m in spec["metrics"]}:
+        return None, "incomparable_metrics"
+
+    rows = candidate.get("journeys")
+    expected = {row["scenario"] for row in naive["journeys"]}
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        return None, "incomparable_journeys"
+    journeys = {row["scenario"]: row["journey_pass"] for row in rows}
+    if journeys.keys() != expected or any(type(passed) is not bool for passed in journeys.values()):
+        return None, "incomparable_journeys"
+
+    comparison = compare(spec, naive["metrics"], metrics)
+    if any(row["verdict"] == "n/a" for row in comparison):
+        return None, "incomparable_metrics"
+    counts = {
+        "wins": sum(row["verdict"] == "win" for row in comparison),
+        "losses": sum(row["verdict"] == "loss" for row in comparison),
+        "journeys_passed": sum(journeys.values()),
+        "journeys_total": len(journeys),
     }
+    if any(type(score_result.get(k)) is not int or score_result[k] != v for k, v in counts.items()):
+        return None, "inconsistent_score_counts"
+    passed = counts["wins"] >= spec["min_wins"] and counts["losses"] == 0 and all(journeys.values())
+    if score_result.get("passed") is not passed:
+        return None, "inconsistent_pass_flag"
+    return {**counts, "passed": passed, "metrics": dict(metrics), "journeys": journeys}, ""
 
 
 def _is_strictly_better_without_regression(
     incumbent: Dict[str, Any],
     candidate: Dict[str, Any],
+    spec: dict,
+    best_metrics: dict,
 ) -> tuple[bool, str]:
     """Return (keep, reason) enforcing zero regression and strict improvement."""
     if candidate["losses"] > incumbent["losses"]:
@@ -134,6 +165,19 @@ def _is_strictly_better_without_regression(
         )
     if candidate["wins"] < incumbent["wins"]:
         return (False, f"regression: wins dropped {incumbent['wins']} -> {candidate['wins']}")
+
+    # Aggregate wins against the naive planner can hide losses versus the last kept plan.
+    lost = [
+        sid for sid, passed in incumbent["journeys"].items()
+        if passed and not candidate["journeys"][sid]
+    ]
+    # Ties are not transitive. Small stepwise declines can exceed the original margin.
+    for label, reference in (("incumbent", incumbent["metrics"]), ("best retained values", best_metrics)):
+        for row in compare(spec, reference, candidate["metrics"]):
+            if row["verdict"] not in ("win", "tie"):
+                lost.append(row["metric"])
+        if lost:
+            return (False, f"regression: {', '.join(lost)} worse than {label}")
     if (
         candidate["journeys_passed"] > incumbent["journeys_passed"]
         or candidate["wins"] > incumbent["wins"]
@@ -142,8 +186,10 @@ def _is_strictly_better_without_regression(
         return (
             True,
             f"improved: journeys {incumbent['journeys_passed']}->{candidate['journeys_passed']}, "
-            f"wins {incumbent['wins']}->{candidate['wins']}",
+            f"wins {incumbent['wins']}->{candidate['wins']}, losses {incumbent['losses']}->{candidate['losses']}",
         )
+    if candidate["losses"] < incumbent["losses"]:
+        return (False, f"no_improvement: losses {incumbent['losses']}->{candidate['losses']} alone")
     return (False, "no_improvement: identical wins, losses, and journeys_passed")
 
 
@@ -158,7 +204,7 @@ def _meets_dod(summary: Dict[str, Any]) -> bool:
 
 
 def run_bounded_improvement_loop(
-    hypotheses: Optional[Sequence[ImprovementHypothesis]] = None,
+    hypotheses: Optional[Iterable[ImprovementHypothesis]] = None,
     baseline_planner: Optional[PlannerFn] = None,
     max_consecutive_no_keep: int = DEFAULT_MAX_CONSECUTIVE_NO_KEEP,
     as_of: Optional[str] = None,
@@ -204,32 +250,58 @@ def run_bounded_improvement_loop(
         }
 
     # 2. Evaluate starting baseline (naive raw-accelerator baseline unless custom baseline supplied)
-    if baseline_planner is None:
-        from scorecard.baseline_naive import plan as naive_baseline_plan
-
-        incumbent_raw = scorer(naive_baseline_plan)
-    else:
-        incumbent_raw = scorer(baseline_planner)
-    incumbent = _extract_summary(incumbent_raw)
+    try:
+        spec = json.loads((SCORECARD_DIR / "metrics.json").read_text())
+        planner = baseline_naive.plan if baseline_planner is None else baseline_planner
+        # Only the frozen scorer can supply its own reference.
+        if scorer is run_scorecard:
+            incumbent_raw = scorer(planner)
+            naive = incumbent_raw["baseline"]
+        else:
+            naive = run_scorecard()["baseline"]
+            incumbent_raw = scorer(planner)
+        incumbent, _ = _extract_summary(incumbent_raw, spec, naive)
+    except Exception:
+        incumbent = None
+    if incumbent is None:
+        return {
+            "schema_version": "m5-improvement-loop/v1",
+            "as_of": run_date,
+            "evidence_class": "SIMULATED",
+            "manifest_verified": True,
+            "stop_reason": "invalid_baseline_score",
+            "iterations": [],
+            "dod_met": False,
+            "passed": False,
+        }
     starting_summary = copy.deepcopy(incumbent)
+    best_metrics = incumbent["metrics"].copy()
 
-    queue = list(hypotheses) if hypotheses is not None else default_m5_hypotheses()
     records: List[Dict[str, Any]] = []
     consecutive_no_keep = 0
-    stop_reason = "hypotheses_exhausted"
+    if _meets_dod(incumbent):
+        stop_reason = "definition_of_done_met"
+        queue = ()
+    else:
+        stop_reason = "hypotheses_exhausted"
+        queue = hypotheses if hypotheses is not None else default_m5_hypotheses()
 
     for idx, hyp in enumerate(queue, start=1):
-        if consecutive_no_keep >= max_consecutive_no_keep:
-            stop_reason = "max_consecutive_no_improvement_reached"
-            break
-
         before_snap = copy.deepcopy(incumbent)
         try:
             cand_raw = scorer(hyp.planner_fn)
-            cand = _extract_summary(cand_raw)
         except Exception as exc:
+            cand = None
             err_name = type(exc).__name__
             reason = f"planner_error:{err_name}"
+        else:
+            try:
+                cand, reason = _extract_summary(cand_raw, spec, naive)
+            except Exception:
+                cand, reason = None, "invalid_candidate_score"
+            err_name = reason
+
+        if cand is None:
             tg_decision, _tg_res, tg_rec = tg.execute_guarded(
                 action_id=f"m5-iter-{idx}-{hyp.hypothesis_id}",
                 tool_name="emit_capacity_alert",
@@ -270,15 +342,7 @@ def run_bounded_improvement_loop(
                 break
             continue
 
-        # Verify all candidate metric values are finite (fail-closed)
-        all_finite = all(
-            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-            for v in cand["metrics"].values()
-        )
-        if not all_finite:
-            should_keep, reason = (False, "non_finite_metric_refused")
-        else:
-            should_keep, reason = _is_strictly_better_without_regression(before_snap, cand)
+        should_keep, reason = _is_strictly_better_without_regression(before_snap, cand, spec, best_metrics)
 
         # Every promotion decision passes through ToolGuardGate
         tg_decision, tg_res, tg_rec = tg.execute_guarded(
@@ -297,9 +361,15 @@ def run_bounded_improvement_loop(
         kept = should_keep and tg_decision == "allow"
         if kept:
             incumbent = cand
+            for metric in spec["metrics"]:
+                name = metric["id"]
+                better = max if metric["better"] == "higher" else min
+                best_metrics[name] = better(best_metrics[name], cand["metrics"][name])
             consecutive_no_keep = 0
             decision_label = "kept"
         else:
+            if should_keep:
+                reason = f"promotion blocked by Tool Guard ({tg_decision})"
             consecutive_no_keep += 1
             decision_label = "reverted"
 
