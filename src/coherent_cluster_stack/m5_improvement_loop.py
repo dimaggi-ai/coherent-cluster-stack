@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from coherent_cluster_stack.contracts import ToolGuardGate
 from coherent_cluster_stack.planner import plan as canonical_plan
+from scorecard import baseline_naive
 from scorecard.evaluator import compare
 from scorecard.run import HERE as SCORECARD_DIR, score as run_scorecard, verify_manifest
 
@@ -110,46 +111,42 @@ def default_m5_hypotheses() -> List[ImprovementHypothesis]:
     ]
 
 
-class _InvalidScore(ValueError):
-    """Score evidence cannot support a comparison or completion claim."""
-
-
-def _extract_summary(score_result: dict, spec: dict, naive: dict) -> dict:
-    """Check reported counts against the frozen reference and identified journeys."""
-    candidate = score_result["candidate"]
+def _extract_summary(score_result: dict, spec: dict, naive: dict) -> tuple[Optional[dict], str]:
+    """Return a validated summary or a fixed refusal code safe for the audit log."""
+    candidate = score_result.get("candidate") if isinstance(score_result, dict) else None
     if not isinstance(candidate, dict):
-        raise _InvalidScore("invalid_candidate_score")
+        return None, "invalid_candidate_score"
     metrics = candidate.get("metrics")
     if not isinstance(metrics, dict):
-        raise _InvalidScore("incomparable_metrics")
+        return None, "incomparable_metrics"
     if not all(type(v) in (int, float) and math.isfinite(v) for v in metrics.values()):
-        raise _InvalidScore("non_finite_metric_refused")
+        return None, "non_finite_metric_refused"
     if metrics.keys() != {m["id"] for m in spec["metrics"]}:
-        raise _InvalidScore("incomparable_metrics")
+        return None, "incomparable_metrics"
 
     rows = candidate.get("journeys")
     expected = {row["scenario"] for row in naive["journeys"]}
     if not isinstance(rows, list) or len(rows) != len(expected):
-        raise _InvalidScore("incomparable_journeys")
+        return None, "incomparable_journeys"
     journeys = {row["scenario"]: row["journey_pass"] for row in rows}
     if journeys.keys() != expected or any(type(passed) is not bool for passed in journeys.values()):
-        raise _InvalidScore("incomparable_journeys")
+        return None, "incomparable_journeys"
 
     comparison = compare(spec, naive["metrics"], metrics)
     if any(row["verdict"] == "n/a" for row in comparison):
-        raise _InvalidScore("incomparable_metrics")
+        return None, "incomparable_metrics"
     counts = {
         "wins": sum(row["verdict"] == "win" for row in comparison),
         "losses": sum(row["verdict"] == "loss" for row in comparison),
         "journeys_passed": sum(journeys.values()),
         "journeys_total": len(journeys),
     }
-    if any(type(score_result[k]) is not int or score_result[k] != v for k, v in counts.items()):
-        raise _InvalidScore("inconsistent_score_counts")
+    if any(type(score_result.get(k)) is not int or score_result[k] != v for k, v in counts.items()):
+        return None, "inconsistent_score_counts"
     passed = counts["wins"] >= spec["min_wins"] and counts["losses"] == 0 and all(journeys.values())
-    if score_result["passed"] is not passed:
-        raise _InvalidScore("inconsistent_pass_flag")
-    return {**counts, "passed": passed, "metrics": dict(metrics), "journeys": journeys}
+    if score_result.get("passed") is not passed:
+        return None, "inconsistent_pass_flag"
+    return {**counts, "passed": passed, "metrics": dict(metrics), "journeys": journeys}, ""
 
 
 def _is_strictly_better_without_regression(
@@ -253,18 +250,20 @@ def run_bounded_improvement_loop(
         }
 
     # 2. Evaluate starting baseline (naive raw-accelerator baseline unless custom baseline supplied)
-    spec = json.loads((SCORECARD_DIR / "metrics.json").read_text())
-    # Anchor every reported score to one frozen reference, even with a custom scorer.
-    naive = run_scorecard()["baseline"]
-    if baseline_planner is None:
-        from scorecard.baseline_naive import plan as naive_baseline_plan
-
-        incumbent_raw = scorer(naive_baseline_plan)
-    else:
-        incumbent_raw = scorer(baseline_planner)
     try:
-        incumbent = _extract_summary(incumbent_raw, spec, naive)
-    except (KeyError, TypeError, ValueError, OverflowError):
+        spec = json.loads((SCORECARD_DIR / "metrics.json").read_text())
+        planner = baseline_naive.plan if baseline_planner is None else baseline_planner
+        # Only the frozen scorer can supply its own reference.
+        if scorer is run_scorecard:
+            incumbent_raw = scorer(planner)
+            naive = incumbent_raw["baseline"]
+        else:
+            naive = run_scorecard()["baseline"]
+            incumbent_raw = scorer(planner)
+        incumbent, _ = _extract_summary(incumbent_raw, spec, naive)
+    except Exception:
+        incumbent = None
+    if incumbent is None:
         return {
             "schema_version": "m5-improvement-loop/v1",
             "as_of": run_date,
@@ -291,10 +290,18 @@ def run_bounded_improvement_loop(
         before_snap = copy.deepcopy(incumbent)
         try:
             cand_raw = scorer(hyp.planner_fn)
-            cand = _extract_summary(cand_raw, spec, naive)
         except Exception as exc:
+            cand = None
             err_name = type(exc).__name__
-            reason = str(exc) if isinstance(exc, _InvalidScore) else f"planner_error:{err_name}"
+            reason = f"planner_error:{err_name}"
+        else:
+            try:
+                cand, reason = _extract_summary(cand_raw, spec, naive)
+            except Exception:
+                cand, reason = None, "invalid_candidate_score"
+            err_name = reason
+
+        if cand is None:
             tg_decision, _tg_res, tg_rec = tg.execute_guarded(
                 action_id=f"m5-iter-{idx}-{hyp.hypothesis_id}",
                 tool_name="emit_capacity_alert",

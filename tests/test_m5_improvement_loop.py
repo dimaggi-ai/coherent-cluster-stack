@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import unittest
+from unittest.mock import Mock, patch
 
 from coherent_cluster_stack.contracts import ToolGuardGate
 from coherent_cluster_stack.m5_improvement_loop import (
@@ -15,7 +16,8 @@ from coherent_cluster_stack.m5_improvement_loop import (
     run_bounded_improvement_loop,
 )
 from coherent_cluster_stack.planner import plan as canonical_plan
-from scorecard.run import score
+from scorecard import baseline_naive
+from scorecard.run import load_scenarios, score
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -168,13 +170,72 @@ class TestM5ImprovementLoop(unittest.TestCase):
         self.assertEqual(report["iterations_executed"], 1)
         self.assertTrue(report["passed"])
 
+    def test_m5_interrupted_baseline_refuses_before_queue_or_guard(self) -> None:
+        def interrupted(view):
+            raise RuntimeError("private fixture detail")
+
+        full = ImprovementHypothesis("full", "Full plan", "ref:full", canonical_plan)
+        for source in ({"baseline_planner": interrupted}, {"scorer": interrupted}):
+            with self.subTest(source=source):
+                queue = iter([full])
+                gate = ToolGuardGate()
+                report = run_bounded_improvement_loop(queue, gate=gate, **source)
+                self.assertFalse(report["passed"])
+                self.assertFalse(report["dod_met"])
+                self.assertEqual(report["stop_reason"], "invalid_baseline_score")
+                self.assertEqual(report["iterations"], [])
+                self.assertEqual(gate.audit_trail, [])
+                self.assertNotIn("private fixture detail", str(report))
+                self.assertTrue(run_bounded_improvement_loop(queue, gate=gate)["passed"])
+
+        with self.assertRaises(KeyboardInterrupt):
+            run_bounded_improvement_loop(scorer=Mock(side_effect=KeyboardInterrupt))
+
+    def test_m5_reuses_only_the_frozen_scorers_reference(self) -> None:
+        with patch.object(baseline_naive, "plan", wraps=baseline_naive.plan) as planner:
+            run_bounded_improvement_loop([])
+            # One frozen reference and one evaluation of the naive planner as incumbent.
+            self.assertEqual(planner.call_count, 2 * len(load_scenarios()))
+
+        def custom(fn):
+            result = score(fn)
+            result.pop("baseline")
+            return result
+
+        self.assertTrue(run_bounded_improvement_loop(scorer=custom)["passed"])
+
+    def test_m5_missing_evidence_is_distinct_from_a_planner_key_error(self) -> None:
+        def crash(view):
+            raise KeyError("private fixture detail")
+
+        def incomplete(fn):
+            result = score(fn)
+            if fn is _partial_fabric_only_planner:
+                del result["candidate"]
+            return result
+
+        report = run_bounded_improvement_loop([
+            ImprovementHypothesis("crash", "Planner crash", "ref:1", crash),
+            ImprovementHypothesis("missing", "Missing score", "ref:2", _partial_fabric_only_planner),
+            ImprovementHypothesis("retry", "Recover", "ref:3", canonical_plan),
+        ], scorer=incomplete)
+        crashed, missing, retry = report["iterations"]
+        self.assertEqual(crashed["reason"], "planner_error:KeyError")
+        self.assertEqual(missing["reason"], "invalid_candidate_score")
+        self.assertIn("invalid_candidate_score", format_improvement_log_rows(report))
+        self.assertNotIn("private fixture detail", str(report))
+        self.assertEqual(retry["decision"], "kept")
+        self.assertTrue(report["passed"])
+
     def test_m5_rejects_incomplete_or_inconsistent_scores_and_recovers(self) -> None:
-        for defect in ("missing metric", "duplicate journey", "unknown journey", "bad flag", "wrong count"):
+        for defect in ("missing metric", "missing ID", "duplicate journey", "unknown journey", "bad flag", "wrong count"):
             with self.subTest(defect=defect):
                 bad = score(canonical_plan)
                 journeys = bad["candidate"]["journeys"]
                 if defect == "missing metric":
                     bad["candidate"]["metrics"].pop("tokens_per_minute_at_slo")
+                elif defect == "missing ID":
+                    journeys[0].pop("scenario")
                 elif defect == "duplicate journey":
                     journeys[0] = journeys[1]
                 elif defect == "unknown journey":
@@ -193,6 +254,7 @@ class TestM5ImprovementLoop(unittest.TestCase):
                     scorer=lambda fn: next(scores),
                 )
                 self.assertEqual([r["decision"] for r in report["iterations"]], ["reverted", "kept"])
+                self.assertNotIn("planner_error", format_improvement_log_rows(report))
                 self.assertTrue(report["passed"])
 
     def test_m5_default_loop_reverts_regression_and_reaches_dod(self) -> None:
