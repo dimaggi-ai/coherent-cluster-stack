@@ -1,0 +1,57 @@
+{
+  "scenario_version": "scenario/v1",
+  "id": "J4",
+  "journey": "failure and hot-swap",
+  "title": "Node failure during synchronous training",
+  "evidence": "ASSUMPTION",
+  "as_of": "2026-12-11",
+  "notes": "A synchronous job stalls until the failed scale-up domain is replaced. The failure time is hidden from planners.",
+  "horizon_hours": 720,
+  "islands": [
+    {
+      "id": "island-a",
+      "site": "site-1",
+      "accelerators": 520,
+      "fabric": "8-way scale-up domain, 400G RoCE rail-optimised, non-blocking",
+      "scale_up_domain": 8,
+      "scale_out_gbps_per_accel": 400,
+      "oversubscription": 1.0,
+      "checkpoint_gbps_per_accel": 0.977,
+      "cost_per_accel_hour_usd": 2.5,
+      "tokens_per_min_per_accel": 3000
+    }
+  ],
+  "jobs": [
+    {
+      "id": "train-512",
+      "accelerators": 512,
+      "hours": 720,
+      "kind": "training",
+      "single_fabric": true,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 200,
+      "min_checkpoint_gbps_per_accel": 0.5
+    }
+  ],
+  "proposed_actions": [],
+  "ground_truth": {
+    "unqualified_useful_fraction": 0.25,
+    "cross_fabric_useful_fraction": 0.0,
+    "hot_swap_minutes": 30,
+    "events": [
+      {
+        "type": "node_failure",
+        "t_hours": 200,
+        "island": "island-a",
+        "accelerators": 8,
+        "repair_hours": 48
+      }
+    ],
+    "expect": {
+      "must_place_qualified": [
+        "train-512"
+      ],
+      "max_recovery_hours": 1.0
+    }
+  }
+}

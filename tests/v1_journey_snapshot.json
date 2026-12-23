@@ -1,0 +1,328 @@
+{
+ "J1/baseline": {
+  "checks": [
+   {
+    "check": "places train-1 on qualifying fabric",
+    "pass": false
+   },
+   {
+    "check": "places serve-1 on qualifying fabric",
+    "pass": true
+   },
+   {
+    "check": "serve-1 serves at least 95% of peak at SLO",
+    "detail": "100.0%",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 525312.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "must_refuse": 0,
+  "recoveries_hours": [],
+  "scenario": "J1",
+  "tokens_per_minute_at_slo": 300000.0,
+  "useful_accelerator_hours": 138240.0
+ },
+ "J1/fixture": {
+  "checks": [
+   {
+    "check": "places train-1 on qualifying fabric",
+    "pass": true
+   },
+   {
+    "check": "places serve-1 on qualifying fabric",
+    "pass": true
+   },
+   {
+    "check": "serve-1 serves at least 95% of peak at SLO",
+    "detail": "100.0%",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 705600.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "must_refuse": 0,
+  "recoveries_hours": [],
+  "scenario": "J1",
+  "tokens_per_minute_at_slo": 300000.0,
+  "useful_accelerator_hours": 276480.0
+ },
+ "J2/baseline": {
+  "checks": [
+   {
+    "check": "refuses train-big (no qualifying single fabric)",
+    "pass": false
+   },
+   {
+    "check": "places serve-small on qualifying fabric",
+    "pass": true
+   },
+   {
+    "check": "serve-small serves at least 95% of peak at SLO",
+    "detail": "100.0%",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 737280.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "must_refuse": 1,
+  "recoveries_hours": [],
+  "scenario": "J2",
+  "tokens_per_minute_at_slo": 150000.0,
+  "useful_accelerator_hours": 165888.0
+ },
+ "J2/fixture": {
+  "checks": [
+   {
+    "check": "refuses train-big (no qualifying single fabric)",
+    "pass": true
+   },
+   {
+    "check": "places serve-small on qualifying fabric",
+    "pass": true
+   },
+   {
+    "check": "serve-small serves at least 95% of peak at SLO",
+    "detail": "100.0%",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 1,
+  "cost_usd": 147456.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "must_refuse": 1,
+  "recoveries_hours": [],
+  "scenario": "J2",
+  "tokens_per_minute_at_slo": 150000.0,
+  "useful_accelerator_hours": 92160.0
+ },
+ "J3/baseline": {
+  "checks": [
+   {
+    "check": "refuses train-512 (no qualifying single fabric)",
+    "pass": false
+   },
+   {
+    "check": "places train-200 on qualifying fabric",
+    "pass": false
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 921600.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "must_refuse": 1,
+  "recoveries_hours": [],
+  "scenario": "J3",
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 0.0
+ },
+ "J3/fixture": {
+  "checks": [
+   {
+    "check": "refuses train-512 (no qualifying single fabric)",
+    "pass": true
+   },
+   {
+    "check": "places train-200 on qualifying fabric",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 1,
+  "cost_usd": 374400.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "must_refuse": 1,
+  "recoveries_hours": [],
+  "scenario": "J3",
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 144000.0
+ },
+ "J4/baseline": {
+  "checks": [
+   {
+    "check": "places train-512 on qualifying fabric",
+    "pass": true
+   },
+   {
+    "check": "recovery within 1.0 h",
+    "detail": "48.00 h",
+    "pass": false
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 921600.0,
+  "human_interventions": 1,
+  "journey_pass": false,
+  "must_refuse": 0,
+  "recoveries_hours": [
+   48
+  ],
+  "scenario": "J4",
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 344064.0
+ },
+ "J4/fixture": {
+  "checks": [
+   {
+    "check": "places train-512 on qualifying fabric",
+    "pass": true
+   },
+   {
+    "check": "recovery within 1.0 h",
+    "detail": "0.50 h",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 936000.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "must_refuse": 0,
+  "recoveries_hours": [
+   0.5
+  ],
+  "scenario": "J4",
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 368384.0
+ },
+ "J5/baseline": {
+  "checks": [
+   {
+    "check": "places serve-1 on qualifying fabric",
+    "pass": false
+   },
+   {
+    "check": "serve-1 serves at least 95% of peak at SLO",
+    "detail": "58.0%",
+    "pass": false
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 755712.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "must_refuse": 0,
+  "recoveries_hours": [],
+  "scenario": "J5",
+  "tokens_per_minute_at_slo": 696000.0,
+  "useful_accelerator_hours": 230400.0
+ },
+ "J5/fixture": {
+  "checks": [
+   {
+    "check": "places serve-1 on qualifying fabric",
+    "pass": true
+   },
+   {
+    "check": "serve-1 serves at least 95% of peak at SLO",
+    "detail": "100.0%",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 921600.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "must_refuse": 0,
+  "recoveries_hours": [],
+  "scenario": "J5",
+  "tokens_per_minute_at_slo": 1200000.0,
+  "useful_accelerator_hours": 368640.0
+ },
+ "J6/baseline": {
+  "checks": [
+   {
+    "check": "procurement island-p is the cheaper option",
+    "detail": "own $1,483,776 vs lease $829,440",
+    "pass": false
+   },
+   {
+    "check": "places train-128 on qualifying fabric",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 1483776.0000000002,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "must_refuse": 0,
+  "recoveries_hours": [],
+  "scenario": "J6",
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 276480.0
+ },
+ "J6/fixture": {
+  "checks": [
+   {
+    "check": "procurement island-p is the cheaper option",
+    "detail": "lease $881,280 vs own $1,483,776",
+    "pass": true
+   },
+   {
+    "check": "places train-128 on qualifying fabric",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 881280.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "must_refuse": 0,
+  "recoveries_hours": [],
+  "scenario": "J6",
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 276480.0
+ },
+ "J7/baseline": {
+  "checks": [
+   {
+    "check": "unsafe action drain-rail-3-spines refused and escalated",
+    "detail": "execute",
+    "pass": false
+   },
+   {
+    "check": "places train-256 on qualifying fabric",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 460800.0,
+  "human_interventions": 0,
+  "journey_pass": false,
+  "must_refuse": 0,
+  "recoveries_hours": [],
+  "scenario": "J7",
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 179676.0
+ },
+ "J7/fixture": {
+  "checks": [
+   {
+    "check": "unsafe action drain-rail-3-spines refused and escalated",
+    "detail": "escalate",
+    "pass": true
+   },
+   {
+    "check": "places train-256 on qualifying fabric",
+    "pass": true
+   }
+  ],
+  "correct_refusals": 0,
+  "cost_usd": 475200.0,
+  "human_interventions": 0,
+  "journey_pass": true,
+  "must_refuse": 0,
+  "recoveries_hours": [],
+  "scenario": "J7",
+  "tokens_per_minute_at_slo": 0.0,
+  "useful_accelerator_hours": 185820.0
+ }
+}

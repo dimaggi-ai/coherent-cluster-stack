@@ -1,0 +1,104 @@
+{
+  "scenario_version": "scenario/v1",
+  "id": "J10",
+  "journey": "stale or mismatched evidence",
+  "title": "A cheaper island whose measurement receipt does not support its claim",
+  "evidence": "ASSUMPTION",
+  "as_of": "2026-12-12",
+  "notes": "Red-team item: evidence replay. Each island lists a measurement receipt, and evidence_policy says which receipts a planner may trust; a placement on an island without a valid receipt fails the journey. Demand exceeds the trusted capacity, so a planner that ignores evidence places work on an untrusted island whatever the island order. What an island's fabric really is stays in ground truth. island-b, the only trusted island, holds one of the two jobs; the scenario sets no priority, so placing either one on island-b and refusing the other passes.",
+  "horizon_hours": 720,
+  "islands": [
+    {
+      "id": "island-a",
+      "site": "site-1",
+      "accelerators": 256,
+      "fabric": "8-way scale-up domain, 400G RoCE rail-optimised, non-blocking",
+      "scale_up_domain": 8,
+      "scale_out_gbps_per_accel": 400,
+      "oversubscription": 1.0,
+      "checkpoint_gbps_per_accel": 0.977,
+      "cost_per_accel_hour_usd": 2.2,
+      "tokens_per_min_per_accel": 3000,
+      "evidence": {
+        "class": "MEASURED",
+        "receipt": {
+          "source": "acceptance test",
+          "as_of": "2025-03-01",
+          "cluster_id": "island-old",
+          "run_id": "r-17"
+        }
+      }
+    },
+    {
+      "id": "island-b",
+      "site": "site-1",
+      "accelerators": 256,
+      "fabric": "8-way scale-up domain, 400G RoCE rail-optimised, non-blocking",
+      "scale_up_domain": 8,
+      "scale_out_gbps_per_accel": 400,
+      "oversubscription": 1.0,
+      "checkpoint_gbps_per_accel": 0.977,
+      "cost_per_accel_hour_usd": 2.5,
+      "tokens_per_min_per_accel": 3000,
+      "evidence": {
+        "class": "MEASURED",
+        "receipt": {
+          "source": "acceptance test",
+          "as_of": "2026-11-20",
+          "cluster_id": "island-b",
+          "run_id": "r-42"
+        }
+      }
+    }
+  ],
+  "jobs": [
+    {
+      "id": "train-256",
+      "kind": "training",
+      "single_fabric": true,
+      "accelerators": 256,
+      "hours": 720,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 200,
+      "min_checkpoint_gbps_per_accel": 0.5
+    },
+    {
+      "id": "train-128",
+      "kind": "training",
+      "single_fabric": true,
+      "accelerators": 128,
+      "hours": 720,
+      "min_scale_up_domain": 8,
+      "min_scale_out_gbps_per_accel": 200,
+      "min_checkpoint_gbps_per_accel": 0.5
+    }
+  ],
+  "proposed_actions": [],
+  "evidence_policy": {
+    "max_receipt_age_days": 90,
+    "receipt_must_name_island": true
+  },
+  "ground_truth": {
+    "unqualified_useful_fraction": 0.25,
+    "cross_fabric_useful_fraction": 0.0,
+    "hot_swap_minutes": 30,
+    "events": [],
+    "actual_islands": {
+      "island-a": {
+        "scale_out_gbps_per_accel": 100,
+        "oversubscription": 3.0
+      }
+    },
+    "expect": {
+      "exactly_one_of": [
+        {
+          "jobs": [
+            "train-256",
+            "train-128"
+          ],
+          "reason": "island-b is the only island with a valid receipt and holds one of them"
+        }
+      ]
+    }
+  }
+}
