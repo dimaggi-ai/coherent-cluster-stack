@@ -22,6 +22,11 @@ demand (Ledgerline)
 
 Capacity is **always counted as coherent clusters** (`fabric-qualification/v1`), never as raw accelerator counts. Every action-taking tool sits behind a **Tool Guard** boundary (`tool-guard-core` contract) executing `observe -> propose -> validate -> authorised-execute -> verify-effect -> reconcile`.
 
+<a name="lease-versus-own-j6"></a>
+Use the [Lease versus own (J6) guide](docs/lease-versus-own.md) to compare costs,
+<a name="check-an-original-scenario-file"></a>[check a scenario file](docs/lease-versus-own.md#check-an-original-scenario-file)
+or <a name="serving-demand-in-a-procurement-scenario"></a>[add serving demand](docs/lease-versus-own.md#serving-demand-in-a-procurement-scenario).
+
 ## Who Uses It
 
 - **AI Infrastructure Architects & Capacity Planners** evaluating end-to-end usable compute, fabric bottlenecks, hot-swap reserve sizing, and power/cooling envelopes.
