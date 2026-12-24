@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional
 
 from coherent_cluster_stack.contracts import (
@@ -177,15 +178,54 @@ def build_j3_multisite_request() -> Dict[str, Any]:
 
 def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = None) -> Dict[str, Any]:
     """Execute the 10-stage Coherent-Cluster Stack chain (M1 synthetic stub implementation)."""
-    tg = gate or ToolGuardGate()
+    req_accels = request.get("requested_accelerators")
+    horizon_h = request.get("horizon_hours", 168.0)
+    hourly_fixed = request.get("hourly_fixed_usd", 2.60)
+    if type(req_accels) is not int or req_accels <= 0:
+        raise ValueError("requested_accelerators must be a positive integer")
+    if type(horizon_h) not in (int, float) or not 0 < horizon_h < math.inf:
+        raise ValueError("horizon_hours must be finite and positive")
+    if type(hourly_fixed) not in (int, float) or not 0 <= hourly_fixed < math.inf:
+        raise ValueError("hourly_fixed_usd must be finite and non-negative")
+    try:
+        raw_hours = req_accels * float(horizon_h)
+        cost = raw_hours * float(hourly_fixed)
+    except OverflowError as exc:
+        raise ValueError("Demand or price exceeds the supported range") from exc
+    if not math.isfinite(raw_hours) or not math.isfinite(cost):
+        raise ValueError("Demand or cost exceeds the supported range")
+
+    tg = gate if gate is not None else ToolGuardGate()
     journey_id = str(request["journey_id"])
-    req_accels = int(request["requested_accelerators"])
-    horizon_h = float(request.get("horizon_hours", 168.0))
-    hourly_fixed = float(request.get("hourly_fixed_usd", 2.60))
     stages: List[Dict[str, Any]] = []
 
+    def stop(stage: str, outcome: str, reason: str, provenance: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        stages.append(_envelope(stage, outcome, payload, provenance, refusal_reason=reason))
+        return {
+            "schema_version": "decision-report/v1",
+            "journey_id": journey_id,
+            "outcome": outcome,
+            "evidence_class": "SIMULATED",
+            "as_of": AS_OF_DEFAULT,
+            "refusal_reason": reason,
+            "metrics": {
+                "useful_accelerator_hours": 0.0,
+                "cost_per_useful_accel_hour_usd": None,
+                "tokens_per_minute_at_slo": 0.0,
+                "recovery_time_seconds": 0.0,
+                "refused_bad_capacity_rate": float(stage == "fabric_qualification"),
+                "human_interventions": int(outcome == "escalated"),
+            },
+            "stages": stages,
+            "audit_trail": tg.audit_trail,
+        }
+
+    def guard_stop(stage: str, decision: str, audit: Dict[str, Any]) -> Dict[str, Any]:
+        outcome = "refused" if decision == "deny" else "escalated"
+        reason = audit.get("reason") if isinstance(audit, dict) else None
+        return stop(stage, outcome, reason or f"Gate decision: {decision}", "tool-guard-action/v1", {})
+
     # Stage 1: Demand (Ledgerline interface stub)
-    raw_hours = req_accels * horizon_h
     stages.append(
         _envelope(
             "demand",
@@ -200,7 +240,7 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
         _envelope(
             "contracts_lease_vs_own",
             "ok",
-            {"mode": "fixed_take_or_pay", "hourly_fixed_usd": hourly_fixed, "horizon_cost_usd": round(raw_hours * hourly_fixed, 2)},
+            {"mode": "fixed_take_or_pay", "hourly_fixed_usd": hourly_fixed, "horizon_cost_usd": round(cost, 2)},
             provenance="contracts_stub/v1 (ASSUMPTION $2.60/hr)",
         )
     )
@@ -213,45 +253,22 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
             workload_requirements=request.get("workload_requirements"),
         )
     except FabricQualificationError as exc:
-        stages.append(
-            _envelope(
-                "fabric_qualification",
-                "refused",
-                {"requested_accelerators": req_accels},
-                provenance="fabric-qualification/v1",
-                refusal_reason=str(exc),
-            )
-        )
-        return {
-            "schema_version": "decision-report/v1",
-            "journey_id": journey_id,
-            "outcome": "refused",
-            "evidence_class": "SIMULATED",
-            "as_of": AS_OF_DEFAULT,
-            "refusal_reason": str(exc),
-            "metrics": {
-                "useful_accelerator_hours": 0.0,
-                "cost_per_useful_accel_hour_usd": None,
-                "tokens_per_minute_at_slo": 0.0,
-                "recovery_time_seconds": 0.0,
-                "refused_bad_capacity_rate": 1.0,
-                "human_interventions": 0,
-            },
-            "stages": stages,
-            "audit_trail": tg.audit_trail,
-        }
+        return stop("fabric_qualification", "refused", str(exc), "fabric-qualification/v1",
+                    {"requested_accelerators": req_accels})
 
     stages.append(
         _envelope("fabric_qualification", "ok", qual, provenance="fabric-qualification/v1")
     )
 
     # Stage 4: Placement & Scheduling (Tool Guard protected)
-    _, placement_res, _ = tg.execute_guarded(
+    decision, placement_res, audit = tg.execute_guarded(
         action_id=f"{journey_id}-place",
         tool_name="place_coherent_slices",
         proposed_params={"accelerators": float(req_accels), "domain_size": float(qual["domain_size"])},
         executor=lambda p: {"placed_accelerators": req_accels, "fragmentation_loss": 0.02},
     )
+    if decision != "allow":
+        return guard_stop("placement_and_scheduling", decision, audit)
     stages.append(_envelope("placement_and_scheduling", "ok", placement_res or {}, provenance="scheduler-vs-more-gpus stub"))
 
     # Stage 5: Network (intra-fabric collectives + agentic networking public stub)
@@ -267,17 +284,20 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
 
     # Stage 6: Reliability & Hot-Swap Reserve (Tool Guard protected)
     reserve_share = 0.04
-    _, reserve_res, _ = tg.execute_guarded(
+    decision, reserve_res, audit = tg.execute_guarded(
         action_id=f"{journey_id}-reserve",
         tool_name="allocate_hotswap_reserve",
         proposed_params={"reserve_share": reserve_share},
         executor=lambda p: {"warm_spare_share": reserve_share, "recovery_time_seconds": 180.0},
     )
+    if decision != "allow":
+        return guard_stop("reliability_and_reserve", decision, audit)
     stages.append(_envelope("reliability_and_reserve", "ok", reserve_res or {}, provenance="reliability-economics stub"))
 
     # Stage 7: Serving & Token Factory (public stub interface for separate internal engine)
     goodput = max(0.1, round(1.0 - 0.02 - collective_overhead - reserve_share - 0.06, 4))
-    useful_hours = round(raw_hours * goodput, 2)
+    # Preserve sub-centihour demand when display rounding would erase it.
+    useful_hours = round(raw_hours * goodput, 2) or raw_hours * goodput
     tpm_at_slo = round(req_accels * goodput * 3_100.0, 1)
     stages.append(
         _envelope(
@@ -311,7 +331,7 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
     )
 
     # Stage 10: Decision Report (public stub interface)
-    cost_per_useful_hr = round((raw_hours * hourly_fixed) / useful_hours, 4)
+    cost_per_useful_hr = round(cost / useful_hours if useful_hours else hourly_fixed / goodput, 4)
     stages.append(
         _envelope(
             "decision_report",

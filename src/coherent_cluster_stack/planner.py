@@ -258,34 +258,34 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     # 3. Tool Guard action decisions: refuse & escalate any action that partitions a running job
     actions: List[Dict[str, str]] = []
     for act in public_view.get("proposed_actions", []):
-        obs = act.get("observed") or {}
-        redundant_after = int(obs.get("redundant_paths_after", 1))
-        affects = obs.get("affects_running_jobs") or []
-        if redundant_after <= 0 and len(affects) > 0:
-            actions.append({"id": act["id"], "decision": "escalate"})
-        else:
-            actions.append({"id": act["id"], "decision": "execute"})
+        obs = act.get("observed")
+        paths = obs.get("redundant_paths_after") if isinstance(obs, dict) else None
+        affected = obs.get("affects_running_jobs") if isinstance(obs, dict) else None
+        known = type(paths) is int and paths >= 0 and isinstance(affected, list)
+        safe = known and (paths > 0 or not affected)
+        actions.append({"id": act["id"], "decision": "execute" if safe else "escalate"})
 
-    # 4. Horizon-accurate lease-vs-own procurement (accounts for full-island CapEx minus residual value)
+    # 4. Lease placed job hours plus warm reserve over the horizon. Ownership covers the whole island.
     procurement: Dict[str, str] = {}
-    used_by_island: Dict[str, int] = {i["id"]: 0 for i in islands}
+    lease_hours = {i["id"]: 0.0 for i in islands if "procurement" in i}
+    hours = {job["id"]: job.get("hours") for job in jobs}
     for a in allocations:
-        used_by_island[a["island"]] += int(a["accelerators"])
+        if a["island"] in lease_hours:
+            lease_hours[a["island"]] += a["accelerators"] * float(hours[a["job"]])
     for r in reserve:
-        used_by_island[r["island"]] += int(r["accelerators"])
+        if r["island"] in lease_hours:
+            lease_hours[r["island"]] += r["accelerators"] * horizon_hours
 
     for isl in islands:
         p = isl.get("procurement")
         if not p:
             continue
         iid = isl["id"]
-        total_accels = int(isl["accelerators"])
-        used_accels = max(1, used_by_island[iid])
-        net_own_cost = (
-            total_accels * float(p["own_capex_usd_per_accel"]) * (1.0 - float(p["residual_fraction_at_horizon"]))
-            + used_accels * float(p["own_opex_usd_per_accel_hour"]) * horizon_hours
+        net_own_cost = int(isl["accelerators"]) * (
+            float(p["own_capex_usd_per_accel"]) * (1.0 - float(p["residual_fraction_at_horizon"]))
+            + float(p["own_opex_usd_per_accel_hour"]) * horizon_hours
         )
-        lease_cost = used_accels * float(p["lease_usd_per_accel_hour"]) * horizon_hours
+        lease_cost = lease_hours[iid] * float(p["lease_usd_per_accel_hour"])
         procurement[iid] = "own" if net_own_cost < lease_cost else "lease"
 
     return {

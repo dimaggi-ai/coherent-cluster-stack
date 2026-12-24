@@ -14,6 +14,8 @@ import math
 import pathlib
 import re
 import secrets
+import threading
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -485,6 +487,32 @@ class HumanApprovalToken:
     signature: str
 
 
+def _freeze_params(params: Any) -> Optional[bytes]:
+    """Canonical JSON preserves numeric types and detaches nested caller data."""
+    def snapshot(value: Any) -> Any:
+        if type(value) is dict:
+            result = {}
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise ValueError("Expected string keys")
+                result[key] = snapshot(item)
+            return result
+        if type(value) is list:
+            return [snapshot(item) for item in value]
+        if value is None or type(value) in (bool, str, int, float):
+            return value
+        raise ValueError("Invalid JSON value")
+
+    if type(params) is not dict:
+        return None
+    try:
+        data = json.dumps(snapshot(params), sort_keys=True, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+        return data.encode("utf-8")
+    except (TypeError, ValueError, RuntimeError):
+        # Includes non-finite numbers, cycles, excessive nesting and concurrent edits.
+        return None
+
+
 class ToolGuardGate:
     """Single deterministic Tool Guard boundary for the entire Coherent-Cluster Stack.
 
@@ -520,6 +548,8 @@ class ToolGuardGate:
         self._audit: List[Dict[str, Any]] = []
         self._prev_hash: str = "0" * 64
         self._proposals: Dict[str, Dict[str, Any]] = {}
+        self._lock = threading.RLock()
+        self._unspent_params: Dict[str, bytes] = {}
         self._secret_key: bytes = secrets.token_bytes(32)
         self._max_autonomous_pnl_usd: float = float(max_autonomous_pnl_usd)
         self._authorized_actors: Dict[str, str] = dict(
@@ -533,11 +563,12 @@ class ToolGuardGate:
 
     def _append_audit(self, record: Dict[str, Any]) -> Dict[str, Any]:
         payload = json.dumps(record, sort_keys=True, separators=(",", ":"))
-        digest = hashlib.sha256((self._prev_hash + payload).encode("utf-8")).hexdigest()
-        entry = {**record, "prev_hash": self._prev_hash, "event_hash": digest}
-        self._prev_hash = digest
-        self._audit.append(entry)
-        return entry
+        with self._lock:
+            digest = hashlib.sha256((self._prev_hash + payload).encode("utf-8")).hexdigest()
+            entry = {**record, "prev_hash": self._prev_hash, "event_hash": digest}
+            self._prev_hash = digest
+            self._audit.append(entry)
+            return deepcopy(entry)
 
     def issue_approval_token(self, actor_id: str, role: str, proposal_id: str) -> HumanApprovalToken:
         """Issue an authenticated approval token for an authorized human actor and role."""
@@ -574,94 +605,50 @@ class ToolGuardGate:
         rollback_plan: str,
         evidence_class: str = "SIMULATED",
     ) -> Dict[str, Any]:
-        """Submit an agent action proposal; returns immutable decision copy (refused / escalated / authorised)."""
-        if proposal_id in self._proposals:
-            raise ToolGuardViolation(f"Duplicate proposal_id {proposal_id!r}")
-
-        if isinstance(pnl_impact_usd, bool) or not isinstance(pnl_impact_usd, (int, float)) or not math.isfinite(pnl_impact_usd):
-            decision = {
-                "proposal_id": proposal_id,
-                "agent_id": agent_id,
-                "tool_name": tool_name,
-                "status": "refused",
-                "reason": "non_finite_pnl_impact_usd",
-                "requires_human_approval": False,
-                "escalated_to": None,
-                "evidence_class": evidence_class,
-            }
-            self._proposals[proposal_id] = dict(decision)
-            self._append_audit({"schema_version": "tool-guard-action/v1", "event": "refuse", **decision})
-            return dict(decision)
-
-        for k, v in proposed_params.items():
-            if isinstance(v, float) and not math.isfinite(v):
-                decision = {
-                    "proposal_id": proposal_id,
-                    "agent_id": agent_id,
-                    "tool_name": tool_name,
-                    "status": "refused",
-                    "reason": f"non_finite_param:{k}",
-                    "requires_human_approval": False,
-                    "escalated_to": None,
-                    "evidence_class": evidence_class,
-                }
-                self._proposals[proposal_id] = dict(decision)
-                self._append_audit({"schema_version": "tool-guard-action/v1", "event": "refuse", **decision})
-                return dict(decision)
-
-        # Forbidden actions are permanently REFUSED (never approvable via approve_escalated)
-        if tool_name in self.UNSAFE_ACTIONS:
-            decision = {
-                "proposal_id": proposal_id,
-                "agent_id": agent_id,
-                "tool_name": tool_name,
-                "status": "refused",
-                "reason": f"forbidden_action:{tool_name}",
-                "requires_human_approval": False,
-                "escalated_to": None,
-                "evidence_class": evidence_class,
-            }
-            self._proposals[proposal_id] = dict(decision)
-            self._append_audit({"schema_version": "tool-guard-action/v1", "event": "refuse_forbidden", **decision})
-            return dict(decision)
-
-        # Non-bounded actions, high P&L impact, or missing rollback plan -> ESCALATED for human review
-        if (
+        """Freeze an action proposal and return a detached copy of its decision."""
+        if not all(type(v) is str and v.strip() for v in (proposal_id, agent_id, tool_name, evidence_class)):
+            raise ToolGuardViolation("Malformed proposal identity")
+        frozen = _freeze_params(proposed_params)
+        status, reason, event = "authorised", "within_bounded_policy_guardrail", "authorise_bounded"
+        if type(pnl_impact_usd) not in (int, float) or not -math.inf < pnl_impact_usd < math.inf:
+            status, reason, event = "refused", "non_finite_pnl_impact_usd", "refuse"
+        elif frozen is None:
+            status, reason, event = "refused", "invalid_proposed_params", "refuse"
+        elif tool_name in self.UNSAFE_ACTIONS:
+            status, reason, event = "refused", f"forbidden_action:{tool_name}", "refuse_forbidden"
+        elif (
             tool_name not in self.BOUNDED_SAFE_ACTIONS
-            or abs(float(pnl_impact_usd)) > self._max_autonomous_pnl_usd
+            or abs(pnl_impact_usd) > self._max_autonomous_pnl_usd
             or not isinstance(rollback_plan, str)
             or not rollback_plan.strip()
         ):
-            decision = {
-                "proposal_id": proposal_id,
-                "agent_id": agent_id,
-                "tool_name": tool_name,
-                "status": "escalated",
-                "reason": "requires_human_approval_guardrail",
-                "requires_human_approval": True,
-                "escalated_to": "dimaggi-cto",
-                "evidence_class": evidence_class,
-            }
-            self._proposals[proposal_id] = dict(decision)
-            self._append_audit({"schema_version": "tool-guard-action/v1", "event": "escalate", **decision})
-            return dict(decision)
+            status, reason, event = "escalated", "requires_human_approval_guardrail", "escalate"
 
         decision = {
             "proposal_id": proposal_id,
             "agent_id": agent_id,
             "tool_name": tool_name,
-            "status": "authorised",
-            "reason": "within_bounded_policy_guardrail",
-            "requires_human_approval": False,
-            "escalated_to": None,
+            "status": status,
+            "reason": reason,
+            "requires_human_approval": status == "escalated",
+            "escalated_to": "dimaggi-cto" if status == "escalated" else None,
             "evidence_class": evidence_class,
         }
-        self._proposals[proposal_id] = dict(decision)
-        self._append_audit({"schema_version": "tool-guard-action/v1", "event": "authorise_bounded", **decision})
-        return dict(decision)
+        with self._lock:
+            if proposal_id in self._proposals:
+                raise ToolGuardViolation(f"Duplicate proposal_id {proposal_id!r}")
+            if status != "refused" and frozen is not None:
+                self._unspent_params[proposal_id] = frozen
+            self._proposals[proposal_id] = decision
+            self._append_audit({"schema_version": "tool-guard-action/v1", "event": event, **decision})
+            return dict(decision)
 
     def approve_escalated(self, proposal_id: str, approval_token: Any) -> Dict[str, Any]:
         """Approve ONLY a known proposal currently in 'escalated' state using an authenticated human token."""
+        with self._lock:
+            return self._approve_locked(proposal_id, approval_token)
+
+    def _approve_locked(self, proposal_id: str, approval_token: Any) -> Dict[str, Any]:
         if proposal_id not in self._proposals:
             self._append_audit({
                 "schema_version": "tool-guard-action/v1",
@@ -715,125 +702,81 @@ class ToolGuardGate:
         """Run observe -> propose -> validate -> authorised_execute -> verify_effect -> reconcile."""
         phases = ["observe", "propose", "validate"]
 
-        if tool_name in self.UNSAFE_ACTIONS:
-            phases.extend(["deny", "escalate"])
-            rec = self._append_audit(
-                {
-                    "schema_version": "tool-guard-action/v1",
-                    "action_id": action_id,
-                    "tool_name": tool_name,
-                    "phase_trace": phases,
-                    "decision": "deny",
-                    "reason": f"Policy denies unsafe action '{tool_name}'; escalated to human.",
-                    "evidence_class": evidence_class,
-                }
-            )
-            return ("deny", None, rec)
-
-        for k, v in proposed_params.items():
-            if isinstance(v, float) and not math.isfinite(v):
-                phases.append("deny")
-                rec = self._append_audit(
-                    {
-                        "schema_version": "tool-guard-action/v1",
-                        "action_id": action_id,
-                        "tool_name": tool_name,
-                        "phase_trace": phases,
-                        "decision": "deny",
-                        "reason": f"Non-finite parameter '{k}' refused fail-closed.",
-                        "evidence_class": evidence_class,
-                    }
-                )
-                return ("deny", None, rec)
-
-        # Tool-specific pre-execution safety guardrails (4-F3, 5-F4)
-        if tool_name == "execute_hotswap_cutover":
-            failed = proposed_params.get("failed_accelerators", 0)
-            reserve = proposed_params.get("reserve_accelerators", 0)
-            if (
-                isinstance(failed, bool)
-                or isinstance(reserve, bool)
-                or not isinstance(failed, (int, float))
-                or not isinstance(reserve, (int, float))
-                or failed <= 0
-                or reserve < failed
-            ):
-                phases.extend(["deny", "escalate"])
-                rec = self._append_audit(
-                    {
-                        "schema_version": "tool-guard-action/v1",
-                        "action_id": action_id,
-                        "tool_name": tool_name,
-                        "phase_trace": phases,
-                        "decision": "deny",
-                        "reason": f"Insufficient hot-swap reserve ({reserve} < {failed}); cutover refused and escalated.",
-                        "evidence_class": evidence_class,
-                    }
-                )
-                return ("deny", None, rec)
-
-        if tool_name == "serve_completion":
-            max_tok = proposed_params.get("max_tokens")
-            if isinstance(max_tok, bool) or not isinstance(max_tok, int) or max_tok < 1 or max_tok > 256:
-                phases.extend(["deny", "escalate"])
-                rec = self._append_audit(
-                    {
-                        "schema_version": "tool-guard-action/v1",
-                        "action_id": action_id,
-                        "tool_name": tool_name,
-                        "phase_trace": phases,
-                        "decision": "deny",
-                        "reason": f"max_tokens out of bounded guardrail [1, 256]: {max_tok!r}",
-                        "evidence_class": evidence_class,
-                    }
-                )
-                return ("deny", None, rec)
-
-        phases.append("authorised_execute")
-        result = executor(proposed_params)
-        phases.append("verify_effect")
-
-        # Independent effect verification: escalate on failed execution effect (4-F3)
-        effect_ok = True
-        if isinstance(result, dict):
-            if result.get("cutover_succeeded") is False or result.get("ok") is False:
-                effect_ok = False
-        if verifier is not None and not verifier(result):
-            effect_ok = False
-
-        if not effect_ok:
-            phases.append("escalate")
-            rec = self._append_audit(
-                {
-                    "schema_version": "tool-guard-action/v1",
-                    "action_id": action_id,
-                    "tool_name": tool_name,
-                    "phase_trace": phases,
-                    "decision": "escalate",
-                    "reason": "Post-execution effect verification failed; escalated to human.",
-                    "evidence_class": evidence_class,
-                }
-            )
-            return ("escalate", result, rec)
-
-        phases.append("reconcile")
-        rec = self._append_audit(
-            {
+        def record(decision: str, reason: str) -> Dict[str, Any]:
+            return self._append_audit({
                 "schema_version": "tool-guard-action/v1",
                 "action_id": action_id,
                 "tool_name": tool_name,
                 "phase_trace": phases,
-                "decision": "allow",
-                "reason": "Validated and effect reconciled.",
+                "decision": decision,
+                "reason": reason,
                 "evidence_class": evidence_class,
-            }
-        )
-        return ("allow", result, rec)
+            })
+
+        def deny(reason: str) -> Tuple[str, None, Dict[str, Any]]:
+            phases.extend(["deny", "escalate"])
+            return "deny", None, record("deny", reason)
+
+        if not all(type(v) is str and v.strip() for v in (action_id, tool_name, evidence_class)):
+            raise ToolGuardViolation("Malformed action identity")
+        if tool_name in self.UNSAFE_ACTIONS:
+            return deny(f"Policy denies unsafe action '{tool_name}'; escalated to human.")
+        frozen = _freeze_params(proposed_params)
+        if frozen is None:
+            return deny("Invalid or non-finite parameters.")
+        params = json.loads(frozen)
+
+        # Keep tool-specific limits in force even for approved proposals.
+        if tool_name == "execute_hotswap_cutover":
+            failed = params.get("failed_accelerators", 0)
+            reserve = params.get("reserve_accelerators", 0)
+            if (type(failed) not in (int, float) or type(reserve) not in (int, float)
+                    or failed <= 0 or reserve < failed):
+                return deny(f"Insufficient hot-swap reserve ({reserve} < {failed}); cutover refused and escalated.")
+        if tool_name == "serve_completion":
+            max_tok = params.get("max_tokens")
+            if type(max_tok) is not int or not 1 <= max_tok <= 256:
+                return deny(f"max_tokens out of bounded guardrail [1, 256]: {max_tok!r}")
+
+        with self._lock:
+            proposal = self._proposals.get(action_id)
+            if proposal is None:
+                if tool_name not in self.BOUNDED_SAFE_ACTIONS:
+                    return deny("Unlisted tool requires an approved proposal.")
+            else:
+                if proposal["status"] not in ("authorised", "human_approved"):
+                    return deny("Proposal is not authorised.")
+                if (proposal["tool_name"] != tool_name or proposal["evidence_class"] != evidence_class
+                        or self._unspent_params.get(action_id) != frozen):
+                    return deny("Proposal already consumed or action differs from proposal.")
+                # Claim before invoking user code. An uncertain effect must never be retried.
+                del self._unspent_params[action_id]
+
+        phases.append("authorised_execute")
+        try:
+            result = executor(params)
+            phases.append("verify_effect")
+            effect_failed = isinstance(result, dict) and (
+                result.get("cutover_succeeded") is False or result.get("ok") is False
+            )
+            if verifier is not None and not verifier(result):
+                effect_failed = True
+        except Exception:
+            failed_phase = phases[-1]
+            phases.append("escalate")
+            return "escalate", None, record("escalate", f"Exception during {failed_phase}.")
+
+        if effect_failed:
+            phases.append("escalate")
+            return "escalate", result, record("escalate", "Post-execution effect verification failed; escalated to human.")
+
+        phases.append("reconcile")
+        return "allow", result, record("allow", "Validated and effect reconciled.")
 
     def verify_audit_chain(self) -> bool:
         """Verify SHA-256 hash chain integrity across all recorded audit events."""
         expected_prev = "0" * 64
-        for entry in self._audit:
+        for entry in self.audit_trail:
             if entry.get("prev_hash") != expected_prev:
                 return False
             body = {k: v for k, v in entry.items() if k not in ("prev_hash", "event_hash")}
@@ -846,4 +789,5 @@ class ToolGuardGate:
 
     @property
     def audit_trail(self) -> List[Dict[str, Any]]:
-        return [dict(e) for e in self._audit]
+        with self._lock:
+            return deepcopy(self._audit)

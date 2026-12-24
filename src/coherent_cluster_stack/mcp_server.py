@@ -32,11 +32,17 @@ def handle_mcp_request(req: Dict[str, Any]) -> Dict[str, Any]:
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
     if method == "tools/call":
-        params = req.get("params") or {}
+        params = req.get("params")
+        if not isinstance(params, dict):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Expected tool parameters"}}
         name = params.get("name")
-        args = params.get("arguments") or {}
+        args = params.get("arguments")
         if name == "run_coherent_stack_journey":
-            j = args.get("journey", "j1")
+            j = args.get("journey") if isinstance(args, dict) else None
+            if j not in ("j1", "j2"):
+                return {"jsonrpc": "2.0", "id": req_id, "error": {
+                    "code": -32602, "message": "journey must be 'j1' or 'j2'",
+                }}
             payload = build_j1_qualified_request() if j == "j1" else build_j2_unqualified_request()
             report = run_stack_pipeline(payload, gate=ToolGuardGate())
             return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "json", "json": report}]}}

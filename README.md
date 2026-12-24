@@ -35,19 +35,19 @@ cd coherent-cluster-stack
 make lint       # Validate all v1 JSON Schemas
 make test       # Run schema, Tool Guard, J1/J2/J3 and frozen scorecard tests
 make scorecard  # Score coherent_cluster_stack.planner:plan against the frozen scorecard
-make demo       # Run J1 + J2 + J3 end-to-end chain and emit structured decision reports
+make demo       # Run J1 and J2 and print their simulated outcomes
 ```
 
 ## Frozen Scorecard
 
-Every milestone is measured against the frozen scorecard in [`scorecard/README.md`](scorecard/README.md) (7 journeys, 6 metrics, naive raw-accelerator baseline, pinned by `scorecard/MANIFEST.sha256`).
+The [frozen scorecard](scorecard/README.md) on `main` covers 10 journeys in v1.1. The original v1 covers 7. Both compare six metrics against a naive raw-accelerator baseline and pin the inputs in `scorecard/MANIFEST.sha256`.
 
 ## Current Milestone Status (M1)
 
 | Journey | Scenario | Expected Outcome | Status |
 |---|---|---|---|
 | **J1** | Qualified single-site coherent cluster (`nvidia_hgx_h200_sxm`, 1,024 GPUs) | All 10 stages execute; emits decision report with `useful_accelerator_hours`, `cost_per_useful_accel_hour_usd`, and `tpm_at_slo` | **PASS (`SIMULATED`)** |
-| **J2** | Unqualified cluster (missing/undated fabric or multi-site claim) | Refused fail-closed at Stage 3 (`fabric_qualification`) before placement or serving | **PASS (`SIMULATED`)** |
+| **J2** | Complete single-site profile with a 2-way scale-up domain for a job requiring 8 | Refused fail-closed at Stage 3 (`fabric_qualification`) before placement or serving | **PASS (`SIMULATED`)** |
 
 ## Evidence Labels
 
