@@ -188,6 +188,13 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(report["refusal_reason"].startswith("fabric_invalid:"))
         self.assertEqual(report["audit_trail"], [])
 
+    def test_mcp_rejects_non_object_parameters(self):
+        for params in (None, []):
+            with self.subTest(params=params):
+                reply = handle_mcp_request({"id": 7, "method": "tools/call", "params": params})
+                self.assertEqual(reply["id"], 7)
+                self.assertEqual(reply["error"]["code"], -32602)
+
     def test_mcp_requires_exact_journey(self):
         def call(args):
             return handle_mcp_request({"id": 7, "method": "tools/call", "params": {
@@ -215,15 +222,50 @@ class PlannerTests(unittest.TestCase):
                 result = plan({"id": "s", "jobs": [], "islands": [], "proposed_actions": [{"id": "a", "observed": obs}]})
                 self.assertEqual(result["actions"][0]["decision"], "escalate" if obs in invalid else "execute")
 
-    def test_lease_actual_job_hours_plus_reserve_vs_own_entire_island(self):
+    @staticmethod
+    def procurement_case():
         island = dict(id="i", accelerators=100, scale_up_domain=8, scale_out_gbps_per_accel=400,
                       oversubscription=1, checkpoint_gbps_per_accel=1, procurement=dict(
                           own_capex_usd_per_accel=10000, residual_fraction_at_horizon=0.30,
                           own_opex_usd_per_accel_hour=1, lease_usd_per_accel_hour=2))
+        job = dict(id="j", kind="training", single_fabric=True, accelerators=56, min_scale_up_domain=8)
+        return dict(id="s", horizon_hours=26280, islands=[island], jobs=[job])
+
+    def test_lease_requires_actual_hours_only_for_placed_procurement_jobs(self):
+        case = self.procurement_case()
+        job = case["jobs"][0]
+        with self.assertRaisesRegex(ValueError, "hours"):
+            plan(case)
+        for hours in (None, False, True, -1, "7", math.nan, math.inf, -math.inf, 10**400, 26281):
+            with self.subTest(hours=hours), self.assertRaisesRegex(ValueError, "hours"):
+                plan(dict(case, jobs=[dict(job, hours=hours)]))
+        self.assertEqual(plan(dict(case, jobs=[dict(job, hours=0.5)]))["procurement"], {"i": "lease"})
+        self.assertEqual(plan(dict(case, jobs=[dict(job, accelerators=101)]))["allocations"], [])
+        del case["islands"][0]["procurement"]
+        self.assertEqual(plan(case)["procurement"], {})
+
+    def test_lease_total_overflow_even_when_each_job_fits(self):
+        case = self.procurement_case()
+        case["horizon_hours"] = 2e306
+        case["jobs"] = [dict(case["jobs"][0], id=j, hours=2e306, accelerators=50) for j in ("a", "b")]
+        with self.assertRaisesRegex(ValueError, "hours"):
+            plan(case)
+
+    def test_invalid_or_overflowing_contract_costs(self):
+        for key in ("own_capex_usd_per_accel", "own_opex_usd_per_accel_hour", "lease_usd_per_accel_hour"):
+            for value in (math.nan, math.inf, 10**400, 1e308):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    case = self.procurement_case()
+                    case["jobs"][0]["hours"] = 1
+                    case["islands"][0]["procurement"][key] = value
+                    plan(case)
+
+    def test_lease_actual_job_hours_plus_reserve_vs_own_entire_island(self):
         # Ownership costs $3,328,000. The third case crosses that threshold only with reserve.
         for count, hours, choice in ((48, 26280, "lease"), (92, 8760, "lease"), (56, 26280, "own")):
             with self.subTest(count=count, hours=hours):
-                job = dict(id="j", kind="training", single_fabric=True, accelerators=count, hours=hours, min_scale_up_domain=8)
-                result = plan(dict(id="s", horizon_hours=26280, islands=[island], jobs=[job]))
+                case = self.procurement_case()
+                case["jobs"][0].update(accelerators=count, hours=hours)
+                result = plan(case)
                 self.assertEqual(result["reserve"], [{"island": "i", "accelerators": 8}])
                 self.assertEqual(result["procurement"], {"i": choice})

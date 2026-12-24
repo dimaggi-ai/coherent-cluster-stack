@@ -9,6 +9,7 @@ and receipt checks (1-F7).
 
 from __future__ import annotations
 
+from sys import float_info
 from typing import Any, Dict, List, Optional
 
 from coherent_cluster_stack.contracts import (
@@ -91,11 +92,17 @@ def _qual_refusal_reason(
     return f"Insufficient free qualified accelerators for job {job['id']} (need {need})"
 
 
+def _procurement_value(name: str, value: Any, upper: float = float_info.max) -> float:
+    """Validate before conversion so very large integers also fail with ValueError."""
+    if type(value) not in (int, float) or not 0 <= value <= upper:
+        raise ValueError(f"Invalid or out-of-range procurement {name}")
+    return float(value)
+
+
 def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     """Generate a coherent-cluster plan/v1 from a scorecard scenario public view."""
     islands: List[Dict[str, Any]] = list(public_view["islands"])
     jobs: List[Dict[str, Any]] = list(public_view["jobs"])
-    horizon_hours = float(public_view.get("horizon_hours", 720.0))
     evidence_policy = public_view.get("evidence_policy")
     scenario_as_of = public_view.get("as_of")
     raw_physical_pools = public_view.get("physical_pools")
@@ -268,25 +275,30 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     # 4. Lease placed job hours plus warm reserve over the horizon. Ownership covers the whole island.
     procurement: Dict[str, str] = {}
     lease_hours = {i["id"]: 0.0 for i in islands if "procurement" in i}
-    hours = {job["id"]: job.get("hours") for job in jobs}
-    for a in allocations:
-        if a["island"] in lease_hours:
-            lease_hours[a["island"]] += a["accelerators"] * float(hours[a["job"]])
-    for r in reserve:
-        if r["island"] in lease_hours:
-            lease_hours[r["island"]] += r["accelerators"] * horizon_hours
+    if lease_hours:
+        horizon_hours = _procurement_value("horizon_hours", public_view.get("horizon_hours", 720.0))
+        hours = {job["id"]: job.get("hours") for job in jobs}
+        for a in allocations:
+            if a["island"] in lease_hours:
+                duration = _procurement_value("job hours", hours[a["job"]], horizon_hours)
+                lease_hours[a["island"]] += _procurement_value("accelerators", a["accelerators"]) * duration
+        for r in reserve:
+            if r["island"] in lease_hours:
+                lease_hours[r["island"]] += r["accelerators"] * horizon_hours
 
-    for isl in islands:
-        p = isl.get("procurement")
-        if not p:
-            continue
-        iid = isl["id"]
-        net_own_cost = int(isl["accelerators"]) * (
-            float(p["own_capex_usd_per_accel"]) * (1.0 - float(p["residual_fraction_at_horizon"]))
-            + float(p["own_opex_usd_per_accel_hour"]) * horizon_hours
-        )
-        lease_cost = lease_hours[iid] * float(p["lease_usd_per_accel_hour"])
-        procurement[iid] = "own" if net_own_cost < lease_cost else "lease"
+        for iid, total in lease_hours.items():
+            _procurement_value("lease hours", total)
+            p = by_id[iid]["procurement"]
+            if not isinstance(p, dict):
+                raise ValueError("Expected procurement terms")
+            capacity = _procurement_value("accelerators", by_id[iid]["accelerators"])
+            capex = _procurement_value("capital cost", p.get("own_capex_usd_per_accel"))
+            residual = _procurement_value("residual fraction", p.get("residual_fraction_at_horizon"), 1.0)
+            opex = _procurement_value("operating cost", p.get("own_opex_usd_per_accel_hour"))
+            rate = _procurement_value("lease rate", p.get("lease_usd_per_accel_hour"))
+            own = _procurement_value("ownership cost", capacity * (capex * (1.0 - residual) + opex * horizon_hours))
+            lease = _procurement_value("lease cost", total * rate)
+            procurement[iid] = "own" if own < lease else "lease"
 
     return {
         "plan_version": PLAN_VERSION,
