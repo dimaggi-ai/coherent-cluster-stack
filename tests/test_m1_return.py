@@ -165,11 +165,20 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(report["outcome"], "approved")
         self.assertEqual(report["metrics"]["cost_per_useful_accel_hour_usd"], 0)
 
-    def test_short_horizon_uses_unrounded_hours_for_unit_cost(self):
-        req = dict(build_j1_qualified_request(), horizon_hours=0.000001)
-        metrics = run_stack_pipeline(req)["metrics"]
-        self.assertGreater(metrics["useful_accelerator_hours"], 0)
-        self.assertEqual(metrics["cost_per_useful_accel_hour_usd"], 3.25)
+    def test_unit_cost_is_independent_of_horizon_and_display_rounding(self):
+        for hours in (1e-6, 9e-6, 1e-5, 168):
+            with self.subTest(hours=hours):
+                report = run_stack_pipeline(dict(build_j1_qualified_request(), horizon_hours=hours))
+                self.assertGreater(report["metrics"]["useful_accelerator_hours"], 0)
+                for record in (report["metrics"], report["stages"][-1]["payload"]):
+                    self.assertEqual(record["cost_per_useful_accel_hour_usd"], 3.25)
+
+    def test_unrepresentable_unit_cost_fails_before_placement(self):
+        req = dict(build_j1_qualified_request(), horizon_hours=1e-6, hourly_fixed_usd=1.7e308)
+        gate = ToolGuardGate()
+        with self.assertRaisesRegex(ValueError, "cost_per_useful_accel_hour_usd"):
+            run_stack_pipeline(req, gate)
+        self.assertEqual(gate.audit_trail, [])
 
     def test_oversized_total_checkpoint_bandwidth(self):
         req = build_j1_qualified_request()

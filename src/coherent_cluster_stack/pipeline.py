@@ -260,6 +260,16 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
         _envelope("fabric_qualification", "ok", qual, provenance="fabric-qualification/v1")
     )
 
+    # Check the simulated unit rate before placement. Raw hours cancel in the
+    # ratio, so rounding the displayed useful hours must not change the price.
+    collective_overhead = round(0.08 * qual["oversubscription"] * (400.0 / qual["scale_out_bw_gbps"]), 4)
+    reserve_share = 0.04
+    goodput = max(0.1, round(1.0 - 0.02 - collective_overhead - reserve_share - 0.06, 4))
+    cost_per_useful_hr = hourly_fixed / goodput
+    if not math.isfinite(cost_per_useful_hr):
+        raise ValueError("cost_per_useful_accel_hour_usd exceeds the supported range")
+    cost_per_useful_hr = round(cost_per_useful_hr, 4)
+
     # Stage 4: Placement & Scheduling (Tool Guard protected)
     decision, placement_res, audit = tg.execute_guarded(
         action_id=f"{journey_id}-place",
@@ -272,7 +282,6 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
     stages.append(_envelope("placement_and_scheduling", "ok", placement_res or {}, provenance="scheduler-vs-more-gpus stub"))
 
     # Stage 5: Network (intra-fabric collectives + agentic networking public stub)
-    collective_overhead = round(0.08 * qual["oversubscription"] * (400.0 / qual["scale_out_bw_gbps"]), 4)
     stages.append(
         _envelope(
             "network",
@@ -283,7 +292,6 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
     )
 
     # Stage 6: Reliability & Hot-Swap Reserve (Tool Guard protected)
-    reserve_share = 0.04
     decision, reserve_res, audit = tg.execute_guarded(
         action_id=f"{journey_id}-reserve",
         tool_name="allocate_hotswap_reserve",
@@ -295,7 +303,6 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
     stages.append(_envelope("reliability_and_reserve", "ok", reserve_res or {}, provenance="reliability-economics stub"))
 
     # Stage 7: Serving & Token Factory (public stub interface for separate internal engine)
-    goodput = max(0.1, round(1.0 - 0.02 - collective_overhead - reserve_share - 0.06, 4))
     # Preserve sub-centihour demand when display rounding would erase it.
     useful_hours = round(raw_hours * goodput, 2) or raw_hours * goodput
     tpm_at_slo = round(req_accels * goodput * 3_100.0, 1)
@@ -331,7 +338,6 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
     )
 
     # Stage 10: Decision Report (public stub interface)
-    cost_per_useful_hr = round(cost / useful_hours if useful_hours else hourly_fixed / goodput, 4)
     stages.append(
         _envelope(
             "decision_report",
