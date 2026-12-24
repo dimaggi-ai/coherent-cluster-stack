@@ -44,6 +44,15 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.run_action(PLACE, {}), "deny")
         self.execute.assert_not_called()
 
+    def test_evidence_mismatch_does_not_consume_proposal(self):
+        self.gate.submit_proposal("p", "agent", PLACE, {}, 1, "undo")
+        self.assertEqual(self.run_action(PLACE, {}, evidence_class="MEASURED"), "deny")
+        self.execute.assert_not_called()
+        self.assertEqual(self.run_action(PLACE, {}, evidence_class="SIMULATED"), "allow")
+        self.assertEqual(self.run_action(PLACE, {}, evidence_class="SIMULATED"), "deny")
+        self.execute.assert_called_once_with({})
+        self.assertTrue(self.gate.verify_audit_chain())
+
     def test_snapshot_exact_match_recovery_and_replay(self):
         params = {"accelerators": 4, "sites": [{"id": 1}]}
         self.gate.submit_proposal("p", "agent", PLACE, params, 1, "undo")
@@ -172,6 +181,24 @@ class PipelineTests(unittest.TestCase):
                 self.assertGreater(report["metrics"]["useful_accelerator_hours"], 0)
                 for record in (report["metrics"], report["stages"][-1]["payload"]):
                     self.assertEqual(record["cost_per_useful_accel_hour_usd"], 3.25)
+
+    def test_useful_hours_underflow_stops_before_placement(self):
+        req = dict(build_j1_qualified_request(), requested_accelerators=1, horizon_hours=5e-324)
+        req["workload_requirements"].update(max_oversubscription=4, min_scale_out_gbps_per_accel=1.0)
+        # The default fabric retains the smallest positive float at 80% goodput.
+        control = run_stack_pipeline(req)
+        self.assertEqual(control["outcome"], "approved")
+        self.assertEqual(control["metrics"]["useful_accelerator_hours"], 5e-324)
+
+        fabric = req["fabric_profile"]["scale_out"]
+        fabric["bandwidth_gbps_per_accelerator"]["value"] = 100
+        fabric["oversubscription"]["value"] = 4
+        gate = ToolGuardGate()
+        with self.assertRaisesRegex(ValueError, "useful_accelerator_hours"):
+            run_stack_pipeline(req, gate)
+        self.assertEqual(gate.audit_trail, [])
+        recovered = run_stack_pipeline(dict(req, horizon_hours=1.0), gate)
+        self.assertEqual(recovered["metrics"]["useful_accelerator_hours"], 0.1)
 
     def test_unrepresentable_unit_cost_fails_before_placement(self):
         req = dict(build_j1_qualified_request(), horizon_hours=1e-6, hourly_fixed_usd=1.7e308)

@@ -265,6 +265,9 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
     collective_overhead = round(0.08 * qual["oversubscription"] * (400.0 / qual["scale_out_bw_gbps"]), 4)
     reserve_share = 0.04
     goodput = max(0.1, round(1.0 - 0.02 - collective_overhead - reserve_share - 0.06, 4))
+    unrounded_useful_hours = raw_hours * goodput
+    if unrounded_useful_hours == 0:
+        raise ValueError("useful_accelerator_hours is below the supported range")
     cost_per_useful_hr = hourly_fixed / goodput
     if not math.isfinite(cost_per_useful_hr):
         raise ValueError("cost_per_useful_accel_hour_usd exceeds the supported range")
@@ -304,7 +307,7 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
 
     # Stage 7: Serving & Token Factory (public stub interface for separate internal engine)
     # Preserve sub-centihour demand when display rounding would erase it.
-    useful_hours = round(raw_hours * goodput, 2) or raw_hours * goodput
+    useful_hours = round(unrounded_useful_hours, 2) or unrounded_useful_hours
     tpm_at_slo = round(req_accels * goodput * 3_100.0, 1)
     stages.append(
         _envelope(
