@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 2s
+
+scrape_configs:
+  - job_name: "coherent-cluster-stack"
+    static_configs:
+      - targets: ["coherent-stack:9400"]
+        labels:
+          harness: "m2-docker"
