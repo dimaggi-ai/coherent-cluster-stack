@@ -1,6 +1,6 @@
 {
   "schema_version": "bom/v1",
-  "as_of": "2026-12-11",
+  "as_of": "2026-12-26",
   "note": "Integration hub dependency pins. Component fixes belong in their own home repositories.",
   "public_components": [
     {"name": "ledgerline", "repo": "https://github.com/dimaggi-ai/ledgerline", "ref": "a841aa4", "license": "Apache-2.0", "stage": "demand_and_contracts"},
@@ -11,9 +11,9 @@
     {"name": "network-vs-more-gpus", "repo": "https://github.com/dimaggi-ai/network-vs-more-gpus", "ref": "main", "license": "public", "stage": "network"},
     {"name": "optical-circuit-intent", "repo": "https://github.com/dimaggi-ai/optical-circuit-intent", "ref": "main", "license": "public", "stage": "network"},
     {"name": "reliability-economics", "repo": "https://github.com/dimaggi-ai/reliability-economics", "ref": "main", "license": "public", "stage": "reliability_and_reserve"},
-    {"name": "ai-cluster-chaos-fidelity", "repo": "https://github.com/dimaggi-ai/ai-cluster-chaos-fidelity", "ref": "main", "license": "public", "stage": "chaos_and_recovery"},
-    {"name": "cooling-pue-ladder", "repo": "https://github.com/dimaggi-ai/cooling-pue-ladder", "ref": "main", "license": "public", "stage": "power_and_cooling"},
-    {"name": "compute-power-placement", "repo": "https://github.com/dimaggi-ai/compute-power-placement", "ref": "main", "license": "public", "stage": "power_and_cooling"},
+    {"name": "ai-cluster-chaos-fidelity", "repo": "https://github.com/dimaggi-ai/ai-cluster-chaos-fidelity", "ref": "509809e8538f53af78a37b2783f8cb988728cd87", "license": "public", "stage": "chaos_and_recovery", "module": "sdc_straggler"},
+    {"name": "cooling-pue-ladder", "repo": "https://github.com/dimaggi-ai/cooling-pue-ladder", "ref": "207df3b6546e5adf4b8f471c52dfd73c2f7adb0e", "license": "public", "stage": "power_and_cooling", "module": "cooling.thermal_goodput"},
+    {"name": "compute-power-placement", "repo": "https://github.com/dimaggi-ai/compute-power-placement", "ref": "ed0693a494f8a8c47216931099bfdfe3ad5649d1", "license": "public", "stage": "power_and_cooling", "module": "readiness"},
     {"name": "tool-guard-core", "repo": "https://github.com/dimaggi-ai/tool-guard-core", "ref": "main", "license": "Apache-2.0", "stage": "tool_guard_boundary"}
   ],
   "internal_engine_stubs": [
