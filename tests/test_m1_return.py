@@ -1,18 +1,36 @@
 """M1 regression cases on synthetic actions, requests and coherent islands."""
 
+import json
 import math
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
 from coherent_cluster_stack.contracts import ToolGuardGate, ToolGuardViolation
 from coherent_cluster_stack.mcp_server import handle_mcp_request
-from coherent_cluster_stack.pipeline import build_j1_qualified_request, run_stack_pipeline
+from coherent_cluster_stack.pipeline import build_j1_qualified_request, build_j2_unqualified_request, run_stack_pipeline
 from coherent_cluster_stack.planner import plan
+from scorecard import evaluator
+from scorecard.run import load_scenarios
 
 PLACE = "place_coherent_slices"
 RESERVE = "allocate_hotswap_reserve"
+
+
+class ComponentInventoryTests(unittest.TestCase):
+    def test_public_components_have_commit_refs_and_license_status(self):
+        path = Path(__file__).resolve().parents[1] / "bom" / "components.lock.json"
+        components = json.loads(path.read_text(encoding="utf-8"))["public_components"]
+        self.assertEqual(len(components), 12)
+        self.assertEqual(len({item["name"] for item in components}), 12)
+        exceptions = {"ledgerline": "Apache-2.0", "tool-guard-core": "Apache-2.0",
+                      "usable-compute": "pending-owner-decision"}
+        for item in components:
+            with self.subTest(component=item["name"]):
+                self.assertRegex(item["ref"], r"^[0-9a-f]{40}$")
+                self.assertEqual(item["license"], exceptions.get(item["name"], "MIT"))
 
 
 class GuardTests(unittest.TestCase):
@@ -43,6 +61,30 @@ class GuardTests(unittest.TestCase):
         decision["status"] = "authorised"
         self.assertEqual(self.run_action(PLACE, {}), "deny")
         self.execute.assert_not_called()
+
+    def test_bounded_tool_without_proposal_has_no_impact_check(self):
+        params = {"accelerators": 4}
+        proposal = self.gate.submit_proposal("p", "agent", PLACE, params, 9_000_000_000, "undo")
+        self.assertEqual(proposal["status"], "escalated")
+        self.assertEqual(self.run_action(PLACE, params), "deny")
+        self.execute.assert_not_called()
+        decision, _, _ = self.gate.execute_guarded("unbound", PLACE, params, self.execute)
+        self.assertEqual(decision, "allow")
+        self.execute.assert_called_once_with(params)
+        self.assertEqual(self.run_action(PLACE, params), "deny")
+
+    def test_default_simulated_approvers_use_role_names(self):
+        gate = ToolGuardGate()
+        for role in ("verifier", "owner"):
+            with self.subTest(role=role):
+                pid = f"proposal-{role}"
+                gate.submit_proposal(pid, "agent", PLACE, {}, 50_000, "undo")
+                token = gate.issue_approval_token(role, role, pid)
+                decision = gate.approve_escalated(pid, token)
+                self.assertEqual(decision["approved_by"], role)
+                self.assertEqual(decision["approved_role"], role)
+        with self.assertRaises(PermissionError):
+            gate.issue_approval_token("verifier", "owner", "p")
 
     def test_evidence_mismatch_does_not_consume_proposal(self):
         self.gate.submit_proposal("p", "agent", PLACE, {}, 1, "undo")
@@ -174,6 +216,16 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(report["outcome"], "approved")
         self.assertEqual(report["metrics"]["cost_per_useful_accel_hour_usd"], 0)
 
+    def test_contract_provenance_reports_actual_hourly_price(self):
+        cases = [(build_j1_qualified_request(), "2.60"), (build_j2_unqualified_request(), "1.60")]
+        for rate, label in ((1.234567, "1.234567"), (1e-8, "0.00000001"), (0, "0.00")):
+            cases.append((dict(build_j1_qualified_request(), hourly_fixed_usd=rate), label))
+        for request, label in cases:
+            with self.subTest(price=label):
+                stage = run_stack_pipeline(request)["stages"][1]
+                self.assertEqual(stage["payload"]["hourly_fixed_usd"], request["hourly_fixed_usd"])
+                self.assertIn(f"${label}/hr", stage["provenance"])
+
     def test_unit_cost_is_independent_of_horizon_and_display_rounding(self):
         for hours in (1e-6, 9e-6, 1e-5, 168):
             with self.subTest(hours=hours):
@@ -240,6 +292,26 @@ class PipelineTests(unittest.TestCase):
 
 
 class PlannerTests(unittest.TestCase):
+    def test_single_fabric_serving_dispatch_refusal_and_recovery(self):
+        scenario = next(sc for sc in load_scenarios() if sc["id"] == "J1")
+        job = next(j for j in scenario["jobs"] if j["id"] == "serve-1")
+        job["single_fabric"] = True
+        demand = job["accelerators"]
+        for count in (demand, 513, demand):
+            with self.subTest(accelerators=count):
+                job["accelerators"] = count
+                result = plan(evaluator.public_view(scenario))
+                evaluator.validate(scenario, result)
+                placed = [a for a in result["allocations"] if a["job"] == job["id"]]
+                if count == demand:
+                    self.assertEqual(len(placed), 1)
+                    self.assertEqual(placed[0]["accelerators"], count)
+                    self.assertEqual(result["dispatch"][job["id"]], {placed[0]["island"]: 1.0})
+                else:
+                    self.assertEqual(placed, [])
+                    self.assertNotIn(job["id"], result["dispatch"])
+                    self.assertIn(job["id"], [r["job"] for r in result["refusals"]])
+
     def test_action_needs_complete_observation_and_a_safe_path(self):
         paths, jobs = "redundant_paths_after", "affects_running_jobs"
         invalid = [None, "unknown", {}, {paths: 0}, {jobs: ["train"]}, {paths: 1, jobs: "train"},

@@ -5,22 +5,22 @@
 
 ## What It Is
 
-**Coherent-Cluster Stack** is the public integration hub joining DIMAGGI's vertically integrated AI infrastructure components into one reproducible, agentic end-to-end flow:
+**Coherent-Cluster Stack** models how fabric limits affect usable compute, serving throughput and cost. The M1 demo runs ten local simulation stages for a qualifying workload and stops early when a check fails.
 
 ```text
-demand (Ledgerline)
+demand
   -> contracts & lease-vs-own
   -> fabric qualification (fabric-qualification/v1)
-  -> placement & scheduling (scheduler-vs-more-gpus, slice-packer-torus, span-contract)
-  -> network (network-vs-more-gpus, optical-circuit-intent, agentic networking stub)
-  -> reliability & hot-swap reserve (reliability-economics, ai-cluster-chaos-fidelity)
-  -> serving & Token Factory (public stub for tokens per minute)
+  -> placement & scheduling
+  -> network
+  -> reliability & hot-swap reserve
+  -> serving & Token Factory
   -> dispatch & load balancing
-  -> power & cooling (cooling-pue-ladder, compute-power-placement)
-  -> decision report (public stub interface)
+  -> power & cooling
+  -> decision report
 ```
 
-Capacity is **always counted as coherent clusters** (`fabric-qualification/v1`), never as raw accelerator counts. Every action-taking tool sits behind a **Tool Guard** boundary (`tool-guard-core` contract) executing `observe -> propose -> validate -> authorised-execute -> verify-effect -> reconcile`.
+Fabric qualification checks scale-up domain size, effective scale-out bandwidth and checkpoint bandwidth against the workload. A multi-site inventory cannot qualify as one coherent fabric. Simulated placement and reserve allocation go through the in-process `ToolGuardGate`.
 
 ## Who Uses It
 
@@ -46,19 +46,21 @@ The [frozen scorecard](scorecard/README.md) on `main` covers 10 journeys in v1.1
 
 | Journey | Scenario | Expected Outcome | Status |
 |---|---|---|---|
-| **J1** | Qualified single-site coherent cluster (`nvidia_hgx_h200_sxm`, 1,024 GPUs) | All 10 stages execute; emits decision report with `useful_accelerator_hours`, `cost_per_useful_accel_hour_usd`, and `tpm_at_slo` | **PASS (`SIMULATED`)** |
+| **J1** | Qualified single-site coherent cluster (`nvidia_hgx_h200_sxm`, 1,024 GPUs) | All 10 stages run and report `useful_accelerator_hours`, `cost_per_useful_accel_hour_usd`, and `tokens_per_minute_at_slo` | **PASS (`SIMULATED`)** |
 | **J2** | Complete single-site profile with a 2-way scale-up domain for a job requiring 8 | Refused fail-closed at Stage 3 (`fabric_qualification`) before placement or serving | **PASS (`SIMULATED`)** |
 
-## Evidence Labels
+## Evidence and provenance
 
-Every numeric value emitted by this repository carries one of four explicit evidence classes and a dated provenance record:
-- **`EXTERNAL`**: Dated public technical specification or published trace with source locator.
-- **`ASSUMPTION`**: Explicit engineering or economic modeling parameter with sensitivity range.
-- **`SIMULATED`**: Offline deterministic model output (current M1 milestone).
-- **`EMULATED-MEASURED`**: Measured on open-source software running in Docker (planned M2–M4; never "production").
+M1 uses synthetic scenarios. Stage envelopes record `evidence_class`, `as_of` and `provenance`. Dated fabric parameters include a source and an as-of date. The report labels the run `SIMULATED` and gives its date. Individual values in the top-level `metrics` object have no separate provenance records.
+
+- **`EXTERNAL`** identifies an external specification or trace.
+- **`ASSUMPTION`** identifies an engineering or pricing input, such as the hourly price shown in the contracts stage.
+- **`SIMULATED`** identifies model output. M1 makes no claims about measured production performance.
+- **`EMULATED-MEASURED`** is reserved for measurements in an emulated environment.
 
 ## Limits
 
-- **M1 Scope:** M1 establishes the typed v1 JSON schemas, pinned component BOM (`bom/components.lock.json`), 10-stage stub chain, Tool Guard boundary, CLI, and MCP tool server with **J1** and **J2** passing on synthetic data (`SIMULATED`).
-- **Open Core Boundary:** Public code calls internal proprietary engines (Token Factory internals, agentic network control internals, decision-report internals) strictly through versioned interfaces with deterministic public stubs.
-- **Not Production Telemetry:** No output in M1 represents live production cluster measurements.
+- **Component revisions.** The [component inventory](bom/components.lock.json) pins 12 source revisions and records their license status. These references do not establish that the components run together. M1 uses local deterministic stubs for Token Factory, agentic networking and decision reporting. It makes no calls to internal engines.
+- **Proposal IDs.** The simulated gate checks a proposal's USD impact when it is submitted. Execution under that ID requires a matching, authorised or human-approved proposal and can run only once. A tool on `BOUNDED_SAFE_ACTIONS` can also run under an ID with no proposal. In that case no proposal or USD limit is checked, even if the same tool and parameters were escalated under another ID. Tool-specific checks still apply. Use the proposal ID when executing a proposal.
+- **Approval simulation.** Code holding the gate can issue approval tokens through `issue_approval_token`. The default approvers are role labels. This simulation cannot establish independent human consent.
+- **MCP compatibility.** The JSON-RPC stub handles `tools/list` and `tools/call` for journeys `j1` and `j2`. It returns “Unknown method” for `initialize`, so a standard MCP client cannot complete the handshake. Use `make demo` to run the examples offline.

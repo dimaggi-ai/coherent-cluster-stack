@@ -162,7 +162,7 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
     dispatch: Dict[str, Dict[str, float]] = {}
     training_islands_used: Dict[str, int] = {}
 
-    # 1. Place single-fabric training jobs first (strictly inside one qualifying coherent fabric)
+    # 1. Place single-fabric jobs first (strictly inside one qualifying coherent fabric)
     ordered_jobs = sorted(jobs, key=lambda j: (0 if j.get("single_fabric", False) else 1, -int(j["accelerators"])))
 
     for job in ordered_jobs:
@@ -206,7 +206,9 @@ def plan(public_view: Dict[str, Any]) -> Dict[str, Any]:
             iid = chosen["id"]
             allocations.append({"job": jid, "island": iid, "accelerators": need})
             _consume(iid, need)
-            if job.get("kind") == "training":
+            if job.get("kind") == "serving":
+                dispatch[jid] = {iid: 1.0}
+            elif job.get("kind") == "training":
                 training_islands_used[iid] = max(training_islands_used.get(iid, 0), int(chosen["scale_up_domain"]))
         else:
             # 1-F8: Count feasible free capacity per physical pool, not per aliased island

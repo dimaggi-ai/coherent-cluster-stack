@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from coherent_cluster_stack.contracts import (
@@ -236,12 +237,15 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
     )
 
     # Stage 2: Contracts & Lease-vs-Own
+    # Show at least two decimal places without rounding away sub-cent prices.
+    whole, _, fraction = format(Decimal(str(hourly_fixed or 0)), "f").partition(".")
+    price_label = f"{whole}.{fraction.ljust(2, '0')}"
     stages.append(
         _envelope(
             "contracts_lease_vs_own",
             "ok",
             {"mode": "fixed_take_or_pay", "hourly_fixed_usd": hourly_fixed, "horizon_cost_usd": round(cost, 2)},
-            provenance="contracts_stub/v1 (ASSUMPTION $2.60/hr)",
+            provenance=f"contracts_stub/v1 (ASSUMPTION ${price_label}/hr)",
         )
     )
 

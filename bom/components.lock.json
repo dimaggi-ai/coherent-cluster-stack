@@ -1,24 +1,24 @@
 {
   "schema_version": "bom/v1",
-  "as_of": "2026-12-11",
-  "note": "Integration hub dependency pins. Component fixes belong in their own home repositories.",
+  "as_of": "2026-12-26",
+  "note": "Component revisions for reference. M1 runs local stubs and does not test these revisions together.",
   "public_components": [
-    {"name": "ledgerline", "repo": "https://github.com/dimaggi-ai/ledgerline", "ref": "a841aa4", "license": "Apache-2.0", "stage": "demand_and_contracts"},
-    {"name": "usable-compute", "repo": "https://github.com/dimaggi-ai/usable-compute", "ref": "main", "license": "pending-owner-decision", "stage": "fabric_qualification"},
-    {"name": "scheduler-vs-more-gpus", "repo": "https://github.com/dimaggi-ai/scheduler-vs-more-gpus", "ref": "main", "license": "public", "stage": "placement_and_dispatch"},
-    {"name": "slice-packer-torus", "repo": "https://github.com/dimaggi-ai/slice-packer-torus", "ref": "main", "license": "public", "stage": "placement"},
-    {"name": "span-contract", "repo": "https://github.com/dimaggi-ai/span-contract", "ref": "main", "license": "public", "stage": "placement"},
-    {"name": "network-vs-more-gpus", "repo": "https://github.com/dimaggi-ai/network-vs-more-gpus", "ref": "main", "license": "public", "stage": "network"},
-    {"name": "optical-circuit-intent", "repo": "https://github.com/dimaggi-ai/optical-circuit-intent", "ref": "main", "license": "public", "stage": "network"},
-    {"name": "reliability-economics", "repo": "https://github.com/dimaggi-ai/reliability-economics", "ref": "main", "license": "public", "stage": "reliability_and_reserve"},
-    {"name": "ai-cluster-chaos-fidelity", "repo": "https://github.com/dimaggi-ai/ai-cluster-chaos-fidelity", "ref": "main", "license": "public", "stage": "chaos_and_recovery"},
-    {"name": "cooling-pue-ladder", "repo": "https://github.com/dimaggi-ai/cooling-pue-ladder", "ref": "main", "license": "public", "stage": "power_and_cooling"},
-    {"name": "compute-power-placement", "repo": "https://github.com/dimaggi-ai/compute-power-placement", "ref": "main", "license": "public", "stage": "power_and_cooling"},
-    {"name": "tool-guard-core", "repo": "https://github.com/dimaggi-ai/tool-guard-core", "ref": "main", "license": "Apache-2.0", "stage": "tool_guard_boundary"}
+    {"name": "ledgerline", "repo": "https://github.com/dimaggi-ai/ledgerline", "ref": "a841aa47c8fca432024bc71236322be2fc3d0396", "license": "Apache-2.0", "stage": "demand_and_contracts"},
+    {"name": "usable-compute", "repo": "https://github.com/dimaggi-ai/usable-compute", "ref": "eca071496c8ef52c5144261aaa02a386d2361c6d", "license": "pending-owner-decision", "stage": "fabric_qualification"},
+    {"name": "scheduler-vs-more-gpus", "repo": "https://github.com/dimaggi-ai/scheduler-vs-more-gpus", "ref": "1c4cf0556d764f9e52d4ab2ad4113cdea2b83897", "license": "MIT", "stage": "placement_and_dispatch"},
+    {"name": "slice-packer-torus", "repo": "https://github.com/dimaggi-ai/slice-packer-torus", "ref": "f2d99608baae1a9262670806d8fedbae1da0b2ef", "license": "MIT", "stage": "placement"},
+    {"name": "span-contract", "repo": "https://github.com/dimaggi-ai/span-contract", "ref": "c444784acdfb865c6b5fe851cb5445fd27baba4a", "license": "MIT", "stage": "placement"},
+    {"name": "network-vs-more-gpus", "repo": "https://github.com/dimaggi-ai/network-vs-more-gpus", "ref": "88b80587aca2ac0002ae95647f9bf5ca40b60223", "license": "MIT", "stage": "network"},
+    {"name": "optical-circuit-intent", "repo": "https://github.com/dimaggi-ai/optical-circuit-intent", "ref": "5576be223bc3084994ed605b5afa78d9d0691b2a", "license": "MIT", "stage": "network"},
+    {"name": "reliability-economics", "repo": "https://github.com/dimaggi-ai/reliability-economics", "ref": "0cd7a16dfbb07d6779b9431fdd44b89fa43d86f7", "license": "MIT", "stage": "reliability_and_reserve"},
+    {"name": "ai-cluster-chaos-fidelity", "repo": "https://github.com/dimaggi-ai/ai-cluster-chaos-fidelity", "ref": "dc5a5577bed4e4fdc2fdc7bc4e86dc6d68c02864", "license": "MIT", "stage": "chaos_and_recovery"},
+    {"name": "cooling-pue-ladder", "repo": "https://github.com/dimaggi-ai/cooling-pue-ladder", "ref": "837d1fa8197396d814d863f8d5e5fee0762e4ea3", "license": "MIT", "stage": "power_and_cooling"},
+    {"name": "compute-power-placement", "repo": "https://github.com/dimaggi-ai/compute-power-placement", "ref": "508864733fdb5a932641bc1a915e349d85e1d847", "license": "MIT", "stage": "power_and_cooling"},
+    {"name": "tool-guard-core", "repo": "https://github.com/dimaggi-ai/tool-guard-core", "ref": "e9bb685c4868414ef7e75bbc8534279fad356010", "license": "Apache-2.0", "stage": "tool_guard_boundary"}
   ],
   "internal_engine_stubs": [
-    {"interface": "token_factory/v1", "mode": "public_stub", "note": "Calls the separate internal Token Factory engine when configured; deterministic public stub otherwise."},
-    {"interface": "agentic_networking/v1", "mode": "public_stub", "note": "Calls the separate internal agentic networking engine when configured; deterministic public stub otherwise."},
-    {"interface": "decision_report/v1", "mode": "public_stub", "note": "Calls the separate internal decision-report engine when configured; deterministic public stub otherwise."}
+    {"interface": "token_factory/v1", "mode": "public_stub", "note": "M1 uses a deterministic local stub without an internal engine connection."},
+    {"interface": "agentic_networking/v1", "mode": "public_stub", "note": "M1 uses a deterministic local stub without an internal engine connection."},
+    {"interface": "decision_report/v1", "mode": "public_stub", "note": "M1 uses a deterministic local stub without an internal engine connection."}
   ]
 }

@@ -556,8 +556,8 @@ class ToolGuardGate:
             authorized_actors
             or {
                 "dimaggi-cto": "dimaggi-cto",
-                "ronnie": "verifier",
-                "maggie": "owner",
+                "verifier": "verifier",
+                "owner": "owner",
             }
         )
 
