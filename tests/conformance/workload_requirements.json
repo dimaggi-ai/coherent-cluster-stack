@@ -1,0 +1,410 @@
+{
+ "contract": "fabric-qualification/v1 workload requirements",
+ "version": 1,
+ "decision": "dimaggi-cto on internal tracker #150 (comment 7652201787)",
+ "encoding": "NaN is the string \"NaN\"; an absent value is an absent key; null requirements are JSON null; huge values are the JSON integer literal 10**400.",
+ "base": {
+  "fabric": {
+   "scale_up_domain": 8,
+   "scale_out_gbps_per_accel": 800,
+   "oversubscription": 1.0,
+   "checkpoint_gbps_per_accel": 1.0
+  },
+  "requirements": {
+   "min_scale_up_domain": 8,
+   "min_scale_out_gbps_per_accel": 100,
+   "min_checkpoint_gbps_per_accel": 0.5
+  }
+ },
+ "cases": [
+  {
+   "id": "1-equality",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 4.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 200,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": true,
+    "reason_code": null
+   }
+  },
+  {
+   "id": "2-scale-out-after-oversubscription",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 25,
+    "oversubscription": 8.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "scale_out"
+   }
+  },
+  {
+   "id": "3-oversubscription-limit",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 400,
+    "oversubscription": 3.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5,
+    "max_oversubscription": 2.0
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "oversubscription_limit"
+   }
+  },
+  {
+   "id": "4a-oversubscription-0.5",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 0.5,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "fabric_invalid"
+   }
+  },
+  {
+   "id": "4b-oversubscription-0",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "fabric_invalid"
+   }
+  },
+  {
+   "id": "4c-oversubscription-NaN",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": "NaN",
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "fabric_invalid"
+   }
+  },
+  {
+   "id": "4d-oversubscription-absent",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "fabric_invalid"
+   }
+  },
+  {
+   "id": "5a-scale-up-domain",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 16,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "scale_up_domain"
+   }
+  },
+  {
+   "id": "5b-checkpoint",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 0.4
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "checkpoint"
+   }
+  },
+  {
+   "id": "6-checkpoint-null",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": null
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "checkpoint_null"
+   }
+  },
+  {
+   "id": "7a-unknown-key",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5,
+    "foo": 1
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "unknown_key"
+   }
+  },
+  {
+   "id": "7b-unknown-key-before-missing-key",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "foo": 1
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "unknown_key"
+   }
+  },
+  {
+   "id": "7c-missing-key",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "missing_key"
+   }
+  },
+  {
+   "id": "8a-empty-object",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {},
+   "expected": {
+    "qualifies": false,
+    "reason_code": "empty_requirements"
+   }
+  },
+  {
+   "id": "8b-null",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": null,
+   "expected": {
+    "qualifies": false,
+    "reason_code": "empty_requirements"
+   }
+  },
+  {
+   "id": "8c-domain-boolean",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": true,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "bad_value"
+   }
+  },
+  {
+   "id": "8d-domain-float",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8.0,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "bad_value"
+   }
+  },
+  {
+   "id": "8e-max-oversubscription-below-1",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5,
+    "max_oversubscription": 0.9
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "bad_value"
+   }
+  },
+  {
+   "id": "9a-requirement-domain-huge",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "bad_value"
+   }
+  },
+  {
+   "id": "9b-requirement-scale-out-huge",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "bad_value"
+   }
+  },
+  {
+   "id": "9c-fabric-domain-huge",
+   "fabric": {
+    "scale_up_domain": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,
+    "scale_out_gbps_per_accel": 800,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "fabric_invalid"
+   }
+  },
+  {
+   "id": "9d-fabric-scale-out-huge",
+   "fabric": {
+    "scale_up_domain": 8,
+    "scale_out_gbps_per_accel": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,
+    "oversubscription": 1.0,
+    "checkpoint_gbps_per_accel": 1.0
+   },
+   "requirements": {
+    "min_scale_up_domain": 8,
+    "min_scale_out_gbps_per_accel": 100,
+    "min_checkpoint_gbps_per_accel": 0.5
+   },
+   "expected": {
+    "qualifies": false,
+    "reason_code": "fabric_invalid"
+   }
+  }
+ ]
+}

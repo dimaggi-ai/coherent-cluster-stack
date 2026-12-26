@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dimaggi.ai/schemas/coherent-cluster-stack/tool_guard_action.v1.schema.json",
+  "title": "ToolGuardActionV1",
+  "type": "object",
+  "required": ["schema_version", "action_id", "tool_name", "phase_trace", "decision", "evidence_class"],
+  "properties": {
+    "schema_version": {"type": "string", "const": "tool-guard-action/v1"},
+    "action_id": {"type": "string", "minLength": 1},
+    "tool_name": {"type": "string", "minLength": 1},
+    "phase_trace": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["observe", "propose", "validate", "authorised_execute", "verify_effect", "reconcile", "deny", "escalate"]
+      },
+      "minItems": 3
+    },
+    "decision": {"type": "string", "enum": ["allow", "deny", "escalate"]},
+    "reason": {"type": "string"},
+    "evidence_class": {"type": "string", "enum": ["EXTERNAL", "ASSUMPTION", "SIMULATED", "EMULATED-MEASURED"]}
+  }
+}
