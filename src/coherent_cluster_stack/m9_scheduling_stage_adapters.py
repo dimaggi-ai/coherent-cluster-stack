@@ -684,7 +684,7 @@ def handle_m9_mcp_request(req: Dict[str, Any]) -> Dict[str, Any]:
     req_id = req.get("id")
     method = req.get("method")
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": M9_MCP_TOOLS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": copy.deepcopy(M9_MCP_TOOLS)}}
     if method == "tools/call":
         params = req.get("params") or {}
         if params.get("name") == "run_m9_scheduling_stages":

@@ -576,7 +576,7 @@ class ToolGuardGate:
         self._authorized_actors = MappingProxyType(dict(authorized_actors))
 
     def _append_audit(self, record: Dict[str, Any]) -> Dict[str, Any]:
-        payload = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        payload = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
         with self._lock:
             digest = hashlib.sha256((self._prev_hash + payload).encode("utf-8")).hexdigest()
             entry = {**record, "prev_hash": self._prev_hash, "event_hash": digest}
@@ -832,7 +832,7 @@ class ToolGuardGate:
             if entry.get("prev_hash") != expected_prev:
                 return False
             body = {k: v for k, v in entry.items() if k not in ("prev_hash", "event_hash")}
-            payload = json.dumps(body, sort_keys=True, separators=(",", ":"))
+            payload = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
             expected_hash = hashlib.sha256((expected_prev + payload).encode("utf-8")).hexdigest()
             if entry.get("event_hash") != expected_hash:
                 return False

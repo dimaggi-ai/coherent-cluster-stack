@@ -655,7 +655,7 @@ def handle_m8_mcp_request(req: Dict[str, Any]) -> Dict[str, Any]:
     req_id = req.get("id")
     method = req.get("method")
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": M8_MCP_TOOLS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": copy.deepcopy(M8_MCP_TOOLS)}}
     if method == "tools/call":
         params = req.get("params") or {}
         if params.get("name") == "run_m8_network_stages":

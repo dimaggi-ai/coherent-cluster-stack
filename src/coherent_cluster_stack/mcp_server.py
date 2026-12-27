@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from typing import Any, Dict
@@ -30,7 +31,7 @@ def handle_mcp_request(req: Dict[str, Any]) -> Dict[str, Any]:
     req_id = req.get("id")
     method = req.get("method")
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": copy.deepcopy(MCP_TOOLS)}}
     if method == "tools/call":
         params = req.get("params") or {}
         name = params.get("name")
@@ -50,7 +51,7 @@ def main() -> int:
         if not line:
             continue
         resp = handle_mcp_request(json.loads(line))
-        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.write(json.dumps(resp, allow_nan=False) + "\n")
         sys.stdout.flush()
     return 0
 

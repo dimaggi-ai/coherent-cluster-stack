@@ -1,6 +1,6 @@
 PYTHON ?= python3
 
-.PHONY: test demo lint scorecard m2-demo m3-demo m4-demo m5-demo m7-demo m8-demo m9-demo clean
+.PHONY: test demo lint guardrails scorecard m2-demo m3-demo m4-demo m5-demo m7-demo m8-demo m9-demo clean
 
 test:
 	PYTHONPATH=src:. $(PYTHON) -m unittest discover -s tests -v
@@ -31,6 +31,9 @@ m9-demo:
 
 lint:
 	PYTHONPATH=src $(PYTHON) -m coherent_cluster_stack.cli validate-schemas
+
+guardrails:
+	$(PYTHON) -B -W error tools/ci_guardrails.py --root . --source-dirs src,tools
 
 scorecard:
 	PYTHONPATH=src:. $(PYTHON) -m scorecard.run --planner coherent_cluster_stack.planner:plan

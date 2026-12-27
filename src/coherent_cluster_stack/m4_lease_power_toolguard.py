@@ -148,7 +148,13 @@ def evaluate_lease_vs_own_power(
             reasons.append(str(exc))
 
         # 3. Power & cooling envelope gate (only if numeric inputs valid)
-        if _is_finite_num(kw_per_accel) and _is_finite_num(pue) and isinstance(opt.get("accelerators"), int):
+        accels = opt.get("accelerators")
+        if (
+            _is_finite_num(kw_per_accel)
+            and _is_finite_num(pue)
+            and isinstance(accels, int)
+            and not isinstance(accels, bool)
+        ):
             it_load_mw = (opt["accelerators"] * kw_per_accel) / 1000.0
             facility_mw = it_load_mw * pue
             if facility_mw > opt["available_power_mw"]:
@@ -398,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
     j6 = evaluate_lease_vs_own_power(as_of=args.as_of)
     j7 = run_tool_guard_agentic_loop(as_of=args.as_of)
     out = {"J6": j6, "J7": j7, "passed": bool(j6["passed"] and j7["passed"])}
-    print(json.dumps(out, indent=2))
+    print(json.dumps(out, indent=2, allow_nan=False))
     return 0 if out["passed"] else 1
 
 

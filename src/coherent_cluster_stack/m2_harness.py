@@ -176,7 +176,7 @@ def _write_challenge_atomically(challenge_path: str, challenge_doc: Dict[str, st
     p = pathlib.Path(challenge_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    content = json.dumps(challenge_doc, indent=2, sort_keys=True) + "\n"
+    content = json.dumps(challenge_doc, indent=2, sort_keys=True, allow_nan=False) + "\n"
     try:
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, p)
@@ -663,7 +663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_live_fault=args.require_live_fault,
             max_receipt_age_seconds=args.max_receipt_age_seconds,
         )
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
         if args.serve_seconds > 0:
             _serve_metrics_temporarily(format_prometheus_metrics(report), args.port, args.serve_seconds)
         return 0 if report["all_passed"] else 1

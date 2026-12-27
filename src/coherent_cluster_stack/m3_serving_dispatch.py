@@ -325,12 +325,15 @@ class OpenAICompatibleHttpBackend:
             raise ValueError(f"max_tokens must be an integer in [1, {_MAX_COMPLETION_TOKENS}]")
         started = _observation_time(self._clock, as_of)  # Refuse a false assertion before sending.
 
-        payload = json.dumps({
-            "model": self.model,
-            "prompt": prompt,
-            "max_tokens": max_tokens,
-            "temperature": 0.0,
-        }).encode("utf-8")
+        payload = json.dumps(
+            {
+                "model": self.model,
+                "prompt": prompt,
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+            },
+            allow_nan=False,
+        ).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/v1/completions",
             data=payload,
@@ -826,12 +829,12 @@ def serve_m3_http(
 ) -> None:
     """Serve /metrics, /m3/j5, and Tool-Guarded POST /v1/completions for Docker smoke tests."""
     metrics_payload = render_m3_prometheus_metrics(report).encode("utf-8")
-    report_payload = json.dumps(report, indent=2).encode("utf-8")
+    report_payload = json.dumps(report, indent=2, allow_nan=False).encode("utf-8")
     tg = gate or ToolGuardGate()
 
     class _Handler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, obj: dict[str, Any]) -> None:
-            body = json.dumps(obj).encode("utf-8")
+            body = json.dumps(obj, allow_nan=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -894,7 +897,7 @@ def main(argv: list[str] | None = None) -> int:
 
     backend = CpuRealTokenBackend()
     report = dispatch_serving_spike(backend=backend)
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, allow_nan=False))
     if args.serve_seconds > 0:
         serve_m3_http(report, backend=backend, port=args.port, serve_seconds=args.serve_seconds)
     return 0 if report["passed"] else 1
