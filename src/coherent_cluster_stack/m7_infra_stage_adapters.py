@@ -9,9 +9,11 @@ without copying component internals:
 Every stage:
   - Enforces Contract v1 (`validate_fabric_qualification_v1`) FIRST — unqualified, multi-site,
     over-capacity, or undated fabrics are refused fail-closed before any downstream calculation.
-  - Binds to the real pinned component module when mounted on `PYTHONPATH`
+  - Uses the component module when mounted on `PYTHONPATH`
     (`binding_mode="live_component_module"`), and falls back transparently to a contract-preserving
     deterministic stub (`binding_mode="contract_stub_component_unmounted"`) in standalone CI clones.
+    BOM pins are declared targets. Verifying the checkout is the runner's responsibility.
+    A stub success only exercises the contract and cannot qualify capacity.
   - Routes quarantine/drain actions through the shared `ToolGuardGate` in `contracts.py`.
   - Emits strict JSON (`allow_nan=False`), canonical `YYYY-MM-DD` dates, and `SIMULATED` evidence.
 """
@@ -47,6 +49,15 @@ M7_STAGE_COMPONENTS = {
     "thermal_goodput_envelope": "cooling-pue-ladder",
 }
 
+# Synthetic contract fixtures from the BOM's ladder.RUNGS and
+# ladder.pue(rung, "temperate", "evaporative"). Mounted tests check both.
+_THERMAL_RUNGS = {
+    "air": ("contained-air", 20.0, 1.0775),
+    "rdhx": ("rear-door-hx", 50.0, 1.101),
+    "dtc_liquid": ("direct-to-chip", 132.0, 1.0375),
+    "immersion": ("immersion", 200.0, 1.025),
+}
+
 
 def _parse_iso_date(value: Any, label: str) -> datetime.date:
     if type(value) is not str or _ISO_DATE_RE.fullmatch(value) is None:
@@ -67,9 +78,12 @@ def _require_pos_int(value: Any, label: str) -> int:
 
 
 def _require_finite_float(value: Any, label: str, *, lo: float = -math.inf, hi: float = math.inf, strict_lo: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+    if type(value) not in (int, float) or not -math.inf < value < math.inf:
         raise ValueError(f"{label} must be finite numeric, got {value!r}")
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label} exceeds float range") from exc
     if (v <= lo if strict_lo else v < lo) or v > hi:
         raise ValueError(f"{label}={v} outside allowed bounds [{lo}, {hi}]")
     return v
@@ -83,6 +97,7 @@ def _load_bom_pins() -> Dict[str, Dict[str, Any]]:
             "component": comp,
             "repo": by_name[comp]["repo"],
             "ref": by_name[comp]["ref"],
+            "pin_basis": "declared_in_bom",
         }
         for stage, comp in M7_STAGE_COMPONENTS.items()
         if comp in by_name
@@ -116,7 +131,10 @@ def _stage_envelope(
 def _try_import(module_name: str) -> Optional[Any]:
     try:
         return importlib.import_module(module_name)
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        # Never silently turn a broken mounted dependency into a passing stub.
+        if exc.name != module_name.split(".")[0]:
+            raise
         return None
 
 
@@ -126,6 +144,8 @@ def build_m7_default_request() -> Dict[str, Any]:
     return {
         **base,
         "journey_id": "M7_integrated_infra_stages",
+        "site_id": "site-a",
+        "workload_id": "j1-dense-training",
         "as_of": AS_OF_M7,
         "sdc_chaos": {
             "run_hours": 720.0,
@@ -165,6 +185,33 @@ def build_m7_default_request() -> Dict[str, Any]:
     }
 
 
+def _check_m7_expectations(request: Dict[str, Any], qualified: Dict[str, Any]) -> None:
+    """M7 requires explicit demand before any stage, including an unmounted stub."""
+    requirements = request.get("workload_requirements")
+    if not isinstance(requirements, dict):
+        raise FabricQualificationError("missing or invalid workload_requirements")
+    for field in ("site_id", "workload_id"):
+        value = request.get(field)
+        if type(value) is not str or not value or value.strip() != value or not value.isprintable():
+            raise FabricQualificationError(f"missing or invalid requested {field}")
+    if qualified["site_id"] != request["site_id"]:
+        raise FabricQualificationError("qualified site does not match requested site")
+    for name in (qualified["fabric_id"], *request["fabric_profile"]["failure_domains"]):
+        if type(name) is not str or not name.strip() or name.strip() != name or not name.isprintable():
+            raise FabricQualificationError("invalid fabric or failure domain name")
+    if type(qualified["max_accelerators_per_fabric"]) is not int:
+        raise FabricQualificationError("fabric ceiling must be an integer")
+    if request["requested_accelerators"] < qualified["domain_size"]:
+        raise FabricQualificationError("inventory cannot fill a scale-up domain")
+    # Contract v1 fills absent requirements with permissive defaults. This
+    # particular binding requires explicit domain and positive bandwidth floors.
+    if "min_scale_up_domain" not in requirements and "tensor_parallel" not in requirements:
+        raise FabricQualificationError("missing required scale-up domain")
+    for field in ("min_scale_out_gbps_per_accel", "min_checkpoint_gbps_per_accel"):
+        if field not in requirements or requirements[field] <= 0:
+            raise FabricQualificationError(f"missing or nonpositive {field}")
+
+
 def run_sdc_burnin_stage(
     request: Dict[str, Any],
     *,
@@ -181,6 +228,7 @@ def run_sdc_burnin_stage(
             workload_requirements=request.get("workload_requirements"),
             reference_date=as_of,
         )
+        _check_m7_expectations(request, qual)
     except FabricQualificationError as exc:
         return _stage_envelope(
             "sdc_burnin_chaos",
@@ -198,18 +246,24 @@ def run_sdc_burnin_stage(
     cfg = copy.deepcopy(request.get("sdc_chaos") or {})
     accels = _require_pos_int(request["requested_accelerators"], "requested_accelerators")
     run_hours = _require_finite_float(cfg.get("run_hours", 720.0), "run_hours", lo=0.0, hi=87_600.0, strict_lo=True)
+    hourly_cost = _require_finite_float(request.get("hourly_fixed_usd", 2.80), "hourly_fixed_usd",
+                                        lo=0.0, strict_lo=True)
+    if qual["scale_up_bw_gbps"] < 1600 or qual["scale_out_bw_gbps"] < 100:
+        raise ValueError("below SDC component bandwidth floor")
     suspect = _require_pos_int(cfg.get("suspect_accelerators", 2), "suspect_accelerators")
     min_gang = _require_pos_int(cfg.get("min_gang_accelerators", max(1, accels - 16)), "min_gang_accelerators")
     if suspect > accels or min_gang > accels:
         raise ValueError("suspect_accelerators and min_gang_accelerators must not exceed requested_accelerators")
 
     active_gate = gate if gate is not None else ToolGuardGate()
-    drain_action = str(cfg.get("drain_action", "allocate_hotswap_reserve"))
+    drain_action = cfg.get("drain_action", "allocate_hotswap_reserve")
+    rollback_plan = cfg.get("rollback_plan", "Restore drained node after burn-in replay passes.")
+    if type(drain_action) is not str or type(rollback_plan) is not str:
+        raise ValueError("drain_action and rollback_plan must be strings")
     if accels - suspect < min_gang:
         # Draining would break active training gang minimum -> force unsafe action check through Tool Guard!
         drain_action = "drain_active_training"
     pnl_impact = _require_finite_float(cfg.get("estimated_pnl_impact_usd", 12_000.0), "estimated_pnl_impact_usd")
-    rollback_plan = str(cfg.get("rollback_plan", "Restore drained node after burn-in replay passes."))
     proposal_id = f"m7-sdc-{qual['fabric_id']}-{accels}-{suspect}"
     tg_decision = active_gate.submit_proposal(
         proposal_id=proposal_id,
@@ -265,9 +319,14 @@ def run_sdc_burnin_stage(
             failure_domains=tuple(fp["failure_domains"]),
             storage_checkpoint_note=fp["storage"].get("note"),
         )
-        comparison = sdc_mod.compare_mitigation_profiles(profile_obj, accels, run_hours, reference_date=ref_date)
+        comparison = sdc_mod.compare_mitigation_profiles(
+            profile_obj, accels, run_hours, reference_date=ref_date,
+            hourly_cost_per_accelerator_usd=hourly_cost,
+        )
         binding_mode = "live_component_module"
         metrics = {
+            "baseline_undetected_poisoned_hours": comparison["baseline"]["undetected_poisoned_hours"],
+            "hardened_undetected_poisoned_hours": comparison["hardened"]["undetected_poisoned_hours"],
             "baseline_useful_accelerator_hours": comparison["baseline"]["useful_accelerator_hours"],
             "hardened_useful_accelerator_hours": comparison["hardened"]["useful_accelerator_hours"],
             "hardened_goodput_ratio": comparison["hardened"]["effective_goodput_ratio"],
@@ -283,8 +342,9 @@ def run_sdc_burnin_stage(
         hardened_ratio = max(0.0, min(0.98, 0.94 - oversub_tax))
         baseline_useful = round(raw_hours * baseline_ratio, 2)
         hardened_useful = round(raw_hours * hardened_ratio, 2)
-        hourly_cost = float(request.get("hourly_fixed_usd", 2.80))
         metrics = {
+            "baseline_undetected_poisoned_hours": None,
+            "hardened_undetected_poisoned_hours": None,
             "baseline_useful_accelerator_hours": baseline_useful,
             "hardened_useful_accelerator_hours": hardened_useful,
             "hardened_goodput_ratio": round(hardened_ratio, 4),
@@ -310,6 +370,9 @@ def run_sdc_burnin_stage(
             "fabric_id": qual["fabric_id"],
             "requested_accelerators": accels,
             "run_hours": run_hours,
+            "hourly_cost_per_accelerator_usd": hourly_cost,
+            "capacity_basis": "contract_preview" if sdc_mod is None else "campaign_simulation",
+            "useful_capacity_withheld": sdc_mod is None or status != "ok",
             "metrics": metrics,
             "tool_guard_decision": tg_decision,
         },
@@ -334,6 +397,7 @@ def run_energized_shell_stage(
             workload_requirements=request.get("workload_requirements"),
             reference_date=as_of,
         )
+        _check_m7_expectations(request, qual)
     except FabricQualificationError as exc:
         return _stage_envelope(
             "energized_shell_power",
@@ -342,6 +406,7 @@ def run_energized_shell_stage(
                 "component_pin": pins,
                 "binding_mode": "refused_before_component_call",
                 "coherent_fabric_qualified": False,
+                "useful_capacity_withheld": True,
                 "conditional_useful_accelerators_per_mw": None,
             },
             provenance=f"{pins['component']}@{pins['ref'][:7]}",
@@ -368,6 +433,27 @@ def run_energized_shell_stage(
     standby_mw = _require_finite_float(cfg.get("pre_delivery_standby_mw", 0.0), "pre_delivery_standby_mw", lo=0.0, hi=500.0)
     pre_obl = _require_finite_float(cfg.get("pre_delivery_obligation_usd", 0.0), "pre_delivery_obligation_usd", lo=0.0, hi=1e11)
 
+    limit = _require_finite_float(cfg.get("max_tolerable_stranded_weeks", 26.0),
+                                  "max_tolerable_stranded_weeks", lo=0.0)
+    if min(util_wks, lpt_wks, sw_wks, grid_mwh, carry_rate, capex_accel) <= 0 or (
+        btm_enabled and min(btm_mwh, btm_wks) <= 0
+    ):
+        raise ValueError("nonpositive schedule or pricing input")
+
+    # The power component checks raw network and aggregate storage rates.
+    # Preserve its workload floors as well as the independent Contract v1 demand.
+    demand = request["workload_requirements"]
+    min_domain = max(8, demand.get("min_scale_up_domain", 1), demand.get("tensor_parallel", 1))
+    min_nic = max(200.0, demand["min_scale_out_gbps_per_accel"] * qual["oversubscription"])
+    min_storage = max(400.0, demand["min_checkpoint_gbps_per_accel"] * accels)
+    max_oversub = min(4.0, demand.get("max_oversubscription", 4.0))
+    bounds = {
+        "min_scale_up_domain_size": min_domain,
+        "min_scale_up_bw_gbps_unidir": 1600.0,
+        "min_scale_out_bw_gbps": min_nic,
+        "min_checkpoint_bw_gbps": min_storage,
+        "max_scale_out_oversubscription": max_oversub,
+    }
     mw_mod = _try_import("readiness.energized_shell")
     if mw_mod is not None:
         fp = request["fabric_profile"]
@@ -396,6 +482,7 @@ def run_energized_shell_stage(
             grid_energy_usd_per_mwh=grid_mwh,
             annual_financing_carry_rate=carry_rate,
             capex_usd_per_accelerator=capex_accel,
+            max_tolerable_stranded_weeks=limit,
             as_of=as_of,
         )
         btm = mw_mod.BtmBridgeSpec(
@@ -407,18 +494,31 @@ def run_energized_shell_stage(
             pre_delivery_obligation_usd=pre_obl,
             as_of=as_of,
         )
-        res = mw_mod.evaluate_energized_shell(env_obj, sched, btm, reference_date=ref_date)
+        workload = mw_mod.WorkloadFabricRequirements(
+            workload_id=request["workload_id"],
+            **{key: mw_mod.DatedMetric(value, "M7 demand and power component floors", as_of, "ASSUMPTION")
+               for key, value in bounds.items()},
+        )
+        res = mw_mod.evaluate_energized_shell(
+            env_obj, sched, btm, reference_date=ref_date, workload_requirements=workload
+        )
         binding_mode = "live_component_module"
         payload_data = {
             "facility_power_mw": res.facility_power_mw,
             "coherent_fabric_qualified": res.coherent_fabric_qualified,
             "electrical_readiness_verdict": res.electrical_readiness_verdict,
             "gate_decision": res.gate_decision,
+            "gate_reason": res.gate_reason,
+            "capacity_basis": "diagnostic_only" if res.gate_decision.startswith("REFUSE") else "conditional_simulation",
+            "schedule": res.schedule,
+            "pricing": res.pricing,
             "btm_bridge_overlap_weeks": res.btm_bridge_overlap_weeks,
             "stranded_weeks_grid_only": res.stranded_weeks_grid_only,
             "stranded_weeks_with_btm": res.stranded_weeks_with_btm,
             "net_savings_with_btm_usd": res.net_savings_with_btm_usd,
-            "conditional_useful_accelerators_per_mw": res.conditional_useful_accelerators_per_mw,
+            "conditional_useful_accelerators_per_mw": (
+                None if res.gate_decision.startswith("REFUSE") else res.conditional_useful_accelerators_per_mw
+            ),
             "input_digest": res.input_digest,
         }
     else:
@@ -428,43 +528,58 @@ def run_energized_shell_stage(
         grid_ready = max(util_wks, lpt_wks, sw_wks)
         stranded_grid = max(0.0, grid_ready - si_wks)
         carry_per_wk = (accels * capex_accel * carry_rate) / 52.0
-        stranded_cost_grid = stranded_grid * carry_per_wk
         if btm_enabled:
-            overlap_wks = max(0.0, grid_ready - max(si_wks, btm_wks))
-            eff_ready = min(grid_ready, btm_wks)
+            bridge_ready = max(sw_wks, btm_wks)
+            overlap_wks = max(0.0, grid_ready - max(si_wks, bridge_ready))
+            eff_ready = min(grid_ready, bridge_ready)
             stranded_btm = max(0.0, eff_ready - si_wks)
             energy_premium = max(0.0, btm_mwh - grid_mwh) * fac_mw * overlap_wks * 168.0
-            pre_cost = pre_obl + standby_mw * btm_mwh * max(0.0, si_wks - btm_wks) * 168.0
+            pre_cost = pre_obl + standby_mw * btm_mwh * max(0.0, min(si_wks, grid_ready) - bridge_ready) * 168.0
             bridge_cost = fac_mw * bridge_capex + energy_premium + pre_cost
             net_savings = (stranded_grid - stranded_btm) * carry_per_wk - bridge_cost
-            verdict = "CONDITIONAL_BTM_BRIDGE" if (stranded_btm <= 26.0 and net_savings >= 0.0) else "REFUSE_STRANDED"
         else:
             overlap_wks, stranded_btm, net_savings = None, None, None
-            verdict = "PASS_GRID" if stranded_grid <= 26.0 else "REFUSE_STRANDED"
+        if stranded_grid <= limit:
+            verdict = "PASS_GRID"
+        elif btm_enabled and overlap_wks > 0 and stranded_btm <= limit and net_savings > 0:
+            verdict = "CONDITIONAL_BTM_BRIDGE"
+        else:
+            verdict = "REFUSE_STRANDED"
+        meets_bounds = (
+            accels >= min_domain and qual["domain_size"] >= min_domain
+            and qual["scale_up_bw_gbps"] >= bounds["min_scale_up_bw_gbps_unidir"]
+            and qual["scale_out_bw_gbps"] >= min_nic and qual["oversubscription"] <= max_oversub
+            and qual["checkpoint_bandwidth_gbps"] >= min_storage
+        )
         digest = hashlib.sha256(
-            json.dumps({"fabric_id": qual["fabric_id"], "accels": accels, "as_of": as_of, "cfg": cfg}, sort_keys=True).encode()
+            json.dumps({"fabric": request["fabric_profile"], "accels": accels, "as_of": as_of,
+                        "cfg": cfg, "workload_id": request["workload_id"], "bounds": bounds},
+                       sort_keys=True, allow_nan=False).encode()
         ).hexdigest()
         payload_data = {
-            "facility_power_mw": round(fac_mw, 4),
-            "coherent_fabric_qualified": True,
+            "facility_power_mw": fac_mw,
+            "coherent_fabric_qualified": False,
+            "capacity_basis": "contract_preview",
             "electrical_readiness_verdict": verdict,
-            "gate_decision": verdict,
+            "gate_decision": verdict if meets_bounds else "REFUSE_UNQUALIFIED_FABRIC",
             "btm_bridge_overlap_weeks": overlap_wks,
             "stranded_weeks_grid_only": stranded_grid,
             "stranded_weeks_with_btm": stranded_btm,
-            "net_savings_with_btm_usd": round(net_savings, 2) if net_savings is not None else None,
-            "conditional_useful_accelerators_per_mw": round((accels * 0.85) / fac_mw, 2),
+            "net_savings_with_btm_usd": net_savings,
+            "conditional_useful_accelerators_per_mw": None,
             "input_digest": digest,
         }
 
+    payload_data["workload_binding"] = {"workload_id": request["workload_id"], **bounds}
     refused = payload_data["gate_decision"].startswith("REFUSE")
+    payload_data["useful_capacity_withheld"] = refused or mw_mod is None
     return _stage_envelope(
         "energized_shell_power",
         "refused" if refused else "ok",
         {"component_pin": pins, "binding_mode": binding_mode, "fabric_id": qual["fabric_id"], **payload_data},
         provenance=f"{pins['component']}@{pins['ref'][:7]} ({binding_mode})",
         as_of=as_of,
-        refusal_reason=payload_data["gate_decision"] if refused else None,
+        refusal_reason=payload_data.get("gate_reason", payload_data["gate_decision"]) if refused else None,
     )
 
 
@@ -483,6 +598,7 @@ def run_thermal_goodput_stage(
             workload_requirements=request.get("workload_requirements"),
             reference_date=as_of,
         )
+        _check_m7_expectations(request, qual)
     except FabricQualificationError as exc:
         return _stage_envelope(
             "thermal_goodput_envelope",
@@ -492,6 +608,7 @@ def run_thermal_goodput_stage(
                 "binding_mode": "refused_before_component_call",
                 "thermal_admitted": False,
                 "coherent_cluster_admitted": False,
+                "useful_capacity_withheld": True,
             },
             provenance=f"{pins['component']}@{pins['ref'][:7]}",
             as_of=as_of,
@@ -500,7 +617,10 @@ def run_thermal_goodput_stage(
 
     cfg = copy.deepcopy(request.get("thermal_goodput") or {})
     accels = _require_pos_int(request["requested_accelerators"], "requested_accelerators")
-    tier_id = str(cfg.get("tier_id", "dtc_liquid"))
+    requested_tier = cfg.get("tier_id", "dtc_liquid")
+    tier_id = "rdhx" if requested_tier == "rear_door_hx" else requested_tier
+    if type(tier_id) is not str or tier_id not in _THERMAL_RUNGS:
+        raise ValueError(f"unsupported cooling tier_id: {tier_id!r}")
     accels_per_rack = _require_pos_int(cfg.get("accelerators_per_rack", 64), "accelerators_per_rack")
     rack_it_kw = _require_finite_float(cfg.get("rack_it_kw", 115.0), "rack_it_kw", lo=0.1, hi=10_000.0)
     hottest_raw = cfg.get("hottest_rack_it_kw")
@@ -509,6 +629,29 @@ def run_thermal_goodput_stage(
     cdu_fail = _require_strict_bool(cfg.get("cdu_pump_failover", False), "cdu_pump_failover")
     min_floor = _require_finite_float(cfg.get("min_goodput_floor", 0.70), "min_goodput_floor", lo=0.0, hi=1.0, strict_lo=True)
 
+    requirements = request["workload_requirements"]
+    # Contract v1 uses effective Gbit/s per accelerator on the network, but
+    # storage.checkpoint_bandwidth_gbps and the cooling API use fabric totals.
+    # Only the requested per-accelerator checkpoint floor needs conversion.
+    effective_bw = qual["scale_out_bw_gbps"] / qual["oversubscription"]
+    min_checkpoint = requirements["min_checkpoint_gbps_per_accel"] * accels
+    binding = {
+        "site_id": request["site_id"],
+        "workload_id": request["workload_id"],
+        "min_scale_out_bw_gbps_per_accel": requirements["min_scale_out_gbps_per_accel"],
+        "min_storage_checkpoint_bw_gbps": min_checkpoint,
+    }
+    rack_count = (accels + accels_per_rack - 1) // accels_per_rack
+    hot = max(rack_it_kw, hottest_kw or rack_it_kw)
+    if rack_count > 100_000 or max(accels_per_rack, qual["max_accelerators_per_fabric"]) > 100_000_000:
+        raise ValueError("thermal inventory exceeds component limits")
+    if hot > rack_count * rack_it_kw:
+        raise ValueError("hottest rack exceeds total IT load")
+    if qual["oversubscription"] > 1000 or max(effective_bw, qual["checkpoint_bandwidth_gbps"]) > 10_000_000:
+        raise ValueError("fabric rates exceed thermal component limits")
+    if as_of < "2026-06-01":
+        raise ValueError("cooling assumptions postdate scenario")
+
     th_mod = _try_import("cooling.thermal_goodput")
     if th_mod is not None:
         fp = request["fabric_profile"]
@@ -516,10 +659,10 @@ def run_thermal_goodput_stage(
             qualification_id=f"ccs-v1-{qual['fabric_id']}",
             site_id=qual["site_id"],
             fabric_id=qual["fabric_id"],
-            workload_id=str(request.get("journey_id", "m7-workload")),
+            workload_id=request["workload_id"],
             scale_up_domain_size=int(qual["domain_size"]),
-            scale_out_bw_gbps_per_accel=float(qual["scale_out_bw_gbps"]),
-            storage_checkpoint_bw_gbps=float(qual["checkpoint_bandwidth_gbps"] or 0.0),
+            scale_out_bw_gbps_per_accel=effective_bw,
+            storage_checkpoint_bw_gbps=qual["checkpoint_bandwidth_gbps"],
             qualified_as_of=as_of,
             evidence_class="SIMULATED",
         )
@@ -536,6 +679,7 @@ def run_thermal_goodput_stage(
             scale_up_domain_size=int(qual["domain_size"]),
             hottest_rack_it_kw=hottest_kw,
             upstream_fabric_qualification=upstream,
+            **binding,
         )
         res = th_mod.evaluate_thermal_goodput(
             cluster,
@@ -546,61 +690,60 @@ def run_thermal_goodput_stage(
             reference_date=ref_date,
         )
         binding_mode = "live_component_module"
-        payload_data = {
-            "tier_id": res.tier_id,
-            "thermal_admitted": res.thermal_admitted,
-            "coherent_cluster_admitted": res.coherent_cluster_admitted,
-            "fabric_qualification_status": res.fabric_qualification_status,
-            "upstream_qualification_id": res.upstream_qualification_id,
-            "effective_pue": res.effective_pue,
-            "total_facility_mw": res.total_facility_mw,
-            "collective_goodput_ratio": res.collective_goodput_ratio,
-            "useful_accelerators": res.useful_accelerators,
-            "useful_accelerators_per_facility_mw": res.useful_accelerators_per_facility_mw,
-            "cdu_failover_applied": res.cdu_failover_applied,
-            "refusal_reason": res.refusal_reason,
-        }
+        # Keep the component's unrounded inputs, stress limits and decision.
+        payload_data = res.to_dict()
+        admitted = res.coherent_cluster_admitted
     else:
         binding_mode = "contract_stub_component_unmounted"
-        tier_defaults = {
-            "air": (40.0, 1.45, False),
-            "rear_door_hx": (80.0, 1.26, True),
-            "dtc_liquid": (132.0, 1.14, True),
-            "immersion": (250.0, 1.06, True),
-        }
-        if tier_id not in tier_defaults:
-            raise ValueError(f"unsupported cooling tier_id: {tier_id!r}")
-        nameplate_kw, base_pue, has_cdu = tier_defaults[tier_id]
-        eff_max = nameplate_kw * max(0.5, 1.0 - max(0.0, ambient_exc) * 0.012)
-        cdu_applied = bool(cdu_fail and has_cdu)
-        if cdu_applied:
-            eff_max *= 0.88
-            base_pue += 0.06
-        worst_kw = max(rack_it_kw, hottest_kw if hottest_kw is not None else rack_it_kw)
-        hard_cut = eff_max * 1.35
-        rack_count = math.ceil(accels / accels_per_rack)
-        fac_mw = (rack_count * rack_it_kw * base_pue) / 1000.0
-        throttle = 1.0 if worst_kw <= eff_max else max(0.0, eff_max / worst_kw)
-        goodput = round(throttle * max(0.5, 0.92 - max(0.0, float(qual["oversubscription"]) - 1.0) * 0.06), 4)
-        thermal_ok = (worst_kw <= hard_cut) and (goodput >= min_floor)
-        refusal = None if thermal_ok else ("hard_thermal_cutoff_exceeded" if worst_kw > hard_cut else "below_min_goodput_floor")
-        useful = round(accels * goodput, 2)
+        # Contract fixture only. Reproduce the ladder veto and floor check
+        # without issuing a qualification, capacity figure or measured receipt.
+        rung, ceiling, base_pue = _THERMAL_RUNGS[tier_id]
+        heat = max(0.0, ambient_exc)
+        pump = cdu_fail and tier_id != "air"
+        derated = ceiling * (1.0 - 0.012 * heat - (0.03 if pump else 0.0))
+        cutoff = min(ceiling, 1.35 * derated)
+        overload = max(0.0, (hot - derated) / derated)
+        throttle = max(0.20, 1.0 / (1.0 + 1.15 * overload))
+        goodput = throttle * (0.90 / (1.0 + 0.12 * (qual["oversubscription"] - 1.0)))
+        pue = base_pue + 0.008 * heat + (0.015 if pump else 0.0)
+        refusal = None
+        if hot > cutoff:
+            refusal = f"thermal_envelope_exceeded:hot_rack_kw={hot}>hard_cutoff_rack_kw({cutoff})"
+        elif goodput < min_floor:
+            refusal = f"goodput_below_floor:{goodput}<{min_floor}"
+        admitted = refusal is None
         payload_data = {
             "tier_id": tier_id,
-            "thermal_admitted": thermal_ok,
-            "coherent_cluster_admitted": thermal_ok,
-            "fabric_qualification_status": "upstream_contract_v1_qualified",
-            "upstream_qualification_id": f"ccs-v1-{qual['fabric_id']}",
-            "effective_pue": round(base_pue, 4),
-            "total_facility_mw": round(fac_mw, 4),
+            "rung_name": rung,
+            "climate": "temperate",
+            "water_mode": "evaporative",
+            "rack_it_kw": rack_it_kw,
+            "hottest_rack_it_kw": hot,
+            "nameplate_max_rack_kw": ceiling,
+            "effective_derated_max_rack_kw": derated,
+            "hard_cutoff_rack_kw": cutoff,
+            "min_goodput_floor": min_floor,
+            "thermal_admitted": admitted,
+            "coherent_cluster_admitted": False,
+            "fabric_qualification_status": "contract_preview_only",
+            "upstream_qualification_id": None,
+            "capacity_basis": "contract_preview",
+            "effective_pue": pue,
+            "total_facility_mw": (rack_count * rack_it_kw / 1000.0) * pue,
             "collective_goodput_ratio": goodput,
-            "useful_accelerators": useful,
-            "useful_accelerators_per_facility_mw": round(useful / fac_mw, 2),
-            "cdu_failover_applied": cdu_applied,
+            "useful_accelerators": None,
+            "useful_accelerators_per_facility_mw": None,
+            "cdu_failover_applied": pump,
             "refusal_reason": refusal,
         }
 
-    admitted = bool(payload_data["coherent_cluster_admitted"])
+    payload_data["requested_tier_id"] = requested_tier
+    payload_data["useful_capacity_withheld"] = not payload_data["coherent_cluster_admitted"]
+    payload_data["workload_binding"] = {
+        **binding,
+        "effective_scale_out_bw_gbps_per_accel": effective_bw,
+        "storage_checkpoint_bw_gbps": qual["checkpoint_bandwidth_gbps"],
+    }
     return _stage_envelope(
         "thermal_goodput_envelope",
         "ok" if admitted else "refused",
@@ -639,6 +782,9 @@ def run_m7_infra_stages(
         "as_of": as_of,
         "evidence_class": "SIMULATED",
         "overall_status": overall,
+        "all_components_mounted": all(
+            stage["payload"]["binding_mode"] == "live_component_module" for stage in stages
+        ),
         "bom_pins": _load_bom_pins(),
         "stages": stages,
         "audit_chain_length": len(active_gate.audit_trail),
@@ -656,7 +802,7 @@ M7_MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "as_of": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
-                "tier_id": {"type": "string", "enum": ["air", "rear_door_hx", "dtc_liquid", "immersion"]},
+                "tier_id": {"type": "string", "enum": [*_THERMAL_RUNGS, "rear_door_hx"]},
             },
         },
     }
