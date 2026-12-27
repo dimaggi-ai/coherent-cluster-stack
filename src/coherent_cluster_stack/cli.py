@@ -28,13 +28,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "validate-schemas":
         schemas = validate_schemas_on_disk()
-        print(json.dumps({"validated_schemas": schemas, "count": len(schemas)}, indent=2))
+        print(json.dumps({"validated_schemas": schemas, "count": len(schemas)}, indent=2, allow_nan=False))
         return 0
 
     if args.command == "run-journey":
         req = build_j1_qualified_request() if args.journey == "j1" else build_j2_unqualified_request()
         report = run_stack_pipeline(req)
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
         return 0
 
     if args.command == "demo":
@@ -48,7 +48,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "J2": {"outcome": j2["outcome"], "refusal_reason": j2.get("refusal_reason")},
             },
         }
-        print(json.dumps(summary, indent=2))
+        print(json.dumps(summary, indent=2, allow_nan=False))
         return 0 if (j1["outcome"] == "approved" and j2["outcome"] == "refused") else 1
 
     return 1

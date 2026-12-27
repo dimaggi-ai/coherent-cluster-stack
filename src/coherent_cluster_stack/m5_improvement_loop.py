@@ -385,7 +385,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_consecutive_no_keep=args.max_no_keep,
         as_of=args.as_of,
     )
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report["passed"] else 1
 
 

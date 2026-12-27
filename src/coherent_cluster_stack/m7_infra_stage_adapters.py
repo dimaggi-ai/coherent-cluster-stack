@@ -814,7 +814,7 @@ def handle_m7_mcp_request(req: Dict[str, Any]) -> Dict[str, Any]:
     req_id = req.get("id")
     method = req.get("method")
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": M7_MCP_TOOLS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": copy.deepcopy(M7_MCP_TOOLS)}}
     if method == "tools/call":
         params = req.get("params") or {}
         if params.get("name") == "run_m7_infra_stages":
