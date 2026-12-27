@@ -20,16 +20,18 @@
     {
       "name": "scheduler-vs-more-gpus",
       "repo": "https://github.com/dimaggi-ai/scheduler-vs-more-gpus",
-      "ref": "main",
+      "ref": "75f63369d8e375c61b573aa6d14ca6eeb7f0dd13",
       "license": "public",
-      "stage": "placement_and_dispatch"
+      "stage": "placement_and_dispatch",
+      "module": "capacity.pd_disaggregation"
     },
     {
       "name": "slice-packer-torus",
       "repo": "https://github.com/dimaggi-ai/slice-packer-torus",
-      "ref": "main",
+      "ref": "6842ca77f1ef1179caf1fe273ba063ae7004a1fa",
       "license": "public",
-      "stage": "placement"
+      "stage": "placement",
+      "module": "slicepacker.gang_fragmentation"
     },
     {
       "name": "span-contract",
