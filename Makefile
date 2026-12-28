@@ -1,6 +1,6 @@
 PYTHON ?= python3
 
-.PHONY: test demo lint guardrails scorecard m2-demo m3-demo m4-demo m5-demo m7-demo m8-demo m9-demo clean
+.PHONY: test demo lint guardrails scorecard m2-demo m3-demo m4-demo m5-demo m7-demo m8-demo m9-demo m11-demo clean
 
 test:
 	PYTHONPATH=src:. $(PYTHON) -m unittest discover -s tests -v
@@ -28,6 +28,9 @@ m8-demo:
 
 m9-demo:
 	PYTHONPATH=src:. $(PYTHON) -m coherent_cluster_stack.m9_scheduling_stage_adapters
+
+m11-demo:
+	PYTHONPATH=src:. $(PYTHON) -m coherent_cluster_stack.m11_runtime_chaos_guardrails
 
 lint:
 	PYTHONPATH=src $(PYTHON) -m coherent_cluster_stack.cli validate-schemas
