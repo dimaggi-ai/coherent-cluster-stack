@@ -385,6 +385,65 @@ class TestCIGuardrailsHillClimb(unittest.TestCase):
         violations = cg.check_repository(ROOT, source_dirs=("src", "tools"))
         self.assertEqual(violations, [], f"Live repo guardrail violations: {violations}")
 
+    def test_dg009_checks_preview_values_despite_markers(self) -> None:
+        for case in CORPUS:
+            if case.expected_rule != "DG009":
+                continue
+            for source in (case.buggy + "# contract_preview pending\n", case.clean.replace("None", "12.5")):
+                with self.subTest(case=case.case_id, source=source):
+                    hits = _eval_case(case, source, ("DG009",))
+                    self.assertEqual([v.rule for v in hits], ["DG009"])
+
+    def test_dg009_distinguishes_live_and_withheld_preview_outputs(self) -> None:
+        source = (
+            'STUB: str = "contract_stub_component_unmounted"\n'
+            'QUOTE = 0\n'
+            'def quote(mounted: bool) -> dict:\n'
+            '    if mounted:\n'
+            '        return {"binding_mode": "live_component_module", "cost_per_useful_petabit_usd": 4.2}\n'
+            '    return {"binding_mode": STUB, "accelerator_hour_cost_usd": 2.8,\n'
+            '            "effective_goodput_ratio": None,\n'
+            '            "cost_per_useful_petabit_usd": None}\n'
+        )
+        self.assertEqual(cg.check_python_source("src/stage.py", source, rules=("DG009",)), [])
+        for line, value in ((7, "-0.1"), (8, "QUOTE")):
+            with self.subTest(value=value):
+                lines = source.splitlines()
+                lines[line - 1] = lines[line - 1].replace("None", value)
+                hits = cg.check_python_source("src/stage.py", "\n".join(lines), rules=("DG009",))
+                self.assertEqual([(v.rule, v.line) for v in hits], [("DG009", line)])
+
+    def test_dg009_helper_does_not_excuse_an_unrelated_direct_quote(self) -> None:
+        source = (
+            'MODE = "contract_stub_component_unmounted"\n'
+            'def live() -> dict:\n'
+            '    MODE = "live_component_module"\n'
+            '    return {"mode": MODE, "goodput": 0.9}\n'
+            'def preview() -> dict:\n'
+            '    payload = {"binding_mode": MODE, "effective_goodput_ratio": 0.9}\n'
+            '    _withhold_economics("fabric_cost_per_bit", payload, "component_unmounted")\n'
+            '    return payload\n'
+        )
+        self.assertEqual(cg.check_python_source("src/stage.py", source, rules=("DG009",)), [])
+        source += 'def leak() -> dict:\n    return {"mode": MODE, "goodput": 0.9}\n'
+        hits = cg.check_python_source("src/stage.py", source, rules=("DG009",))
+        self.assertEqual([(v.rule, v.line) for v in hits], [("DG009", 10)])
+
+    def test_dg009_later_assignment_cannot_clear_an_earlier_quote(self) -> None:
+        source = (
+            'STUB = "contract_stub_component_unmounted"\n'
+            'def quote(preview: bool) -> dict:\n'
+            '    saved = 12.5\n'
+            '    if preview:\n'
+            '        return {"mode": STUB, "saved_useful_accel_hours_per_fault": saved, "contract_preview": True}\n'
+            '    saved = None\n'
+            '    return {"mode": "live_component_module", "saved_useful_accel_hours_per_fault": saved}\n'
+        )
+        hits = cg.check_python_source("src/stage.py", source, rules=("DG009",))
+        self.assertEqual([(v.rule, v.line) for v in hits], [("DG009", 5)])
+        fixed = source.replace("saved = 12.5", "saved = None")
+        self.assertEqual(cg.check_python_source("src/stage.py", fixed, rules=("DG009",)), [])
+
     def test_m4_bool_accelerators_and_mcp_deepcopy_regressions(self) -> None:
         # Regression for latent DG002 hazard caught in m4_lease_power_toolguard.py:
         # boolean accelerators (True == 1 in Python) must be refused, not treated as 1 GPU.

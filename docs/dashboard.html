@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DIMAGGI Coherent-Cluster Stack — Architecture, Scorecard &amp; 52/52 CI Guardrails</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="assets/shared-mark-dark.svg" alt="DIMAGGI star mark" class="brand-mark" width="38" height="38" />
+      <div>
+        <h1>DIMAGGI Coherent-Cluster Stack</h1>
+        <p class="subtitle">Vertically Integrated AI Infrastructure &middot; Contract v1 &middot; Tool Guard &middot; 52/52 CI Guardrails</p>
+      </div>
+    </div>
+    <div class="badges" id="header-badges"></div>
+  </header>
+
+  <main class="container">
+    <section class="notice" id="evidence-notice" role="status">
+      Loading verified bundle from <code>data/stack_dashboard.json</code>&hellip;
+    </section>
+
+    <section class="kpi-grid" id="kpi-grid" aria-label="Summary metrics"></section>
+
+    <section class="panel" aria-labelledby="arch-title">
+      <div class="panel-head">
+        <div>
+          <h2 id="arch-title">10-Stage Coherent-Cluster Architecture Flow</h2>
+          <p class="muted">Click any stage to inspect its typed schema boundary, BOM pin, and evidence class.</p>
+        </div>
+        <span class="pill pill-sim">Coherent Clusters Only</span>
+      </div>
+      <div class="stage-flow" id="stage-flow" role="list"></div>
+      <div class="stage-detail" id="stage-detail" aria-live="polite"></div>
+    </section>
+
+    <div class="two-col">
+      <section class="panel" aria-labelledby="scorecard-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="scorecard-title">Frozen Scorecard (Candidate vs Raw-GPU Baseline)</h2>
+            <p class="muted">Generated live from immutable <code>scorecard/v1</code> scenarios.</p>
+          </div>
+          <span class="pill pill-sim" id="scorecard-verdict">SIMULATED</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th class="num">Naive Baseline</th>
+                <th class="num">Coherent Stack</th>
+                <th>Verdict</th>
+              </tr>
+            </thead>
+            <tbody id="scorecard-metrics-body"></tbody>
+          </table>
+        </div>
+        <div class="journeys-strip" id="journeys-strip"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="guardrails-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="guardrails-title">52/52 Historical Regression Guardrails</h2>
+            <p class="muted">Hill-climb from 0% baseline to 90.38% static (<code>DG001&ndash;DG011</code>) and 100% combined with <code>M11</code> runtime chaos probes.</p>
+          </div>
+          <span class="pill pill-ver" id="guardrails-verdict">VERIFIED</span>
+        </div>
+        <div class="hill-climb" id="hill-climb-bars"></div>
+        <h3 class="subhead">M11 Runtime &amp; Chaos Probes (Non-Static 5/52)</h3>
+        <div class="probe-grid" id="runtime-probes"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span>DIMAGGI AI Infrastructure &middot; Apache-2.0 &middot; Draft static dashboard bundle (not published without owner decision).</span>
+    <span id="footer-as-of"></span>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -28,6 +28,9 @@ jobs:
       - name: Run static CI guardrails (DG001-DG011)
         run: make guardrails
 
+      - name: Verify Pages dashboard bundle has zero drift
+        run: PYTHONPATH=src:. python3 -B -W error tools/build_pages_dashboard.py --check
+
       - name: Run unit and journey tests
         run: PYTHON="python3 -B -W error" make test
 
