@@ -441,18 +441,73 @@ def check_dg008_contract_v1_and_no_legacy_keys(path: str, tree: ast.AST, lines: 
     return out
 
 
+def _preview_binding(expr: ast.expr, parents: Dict[int, ast.AST]) -> ast.expr:
+    """Resolve a simple assignment in the nearest function or module."""
+    if not isinstance(expr, ast.Name):
+        return expr
+    scope = parents.get(id(expr))
+    while scope is not None:
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+            for stmt in reversed(scope.body):
+                if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
+                    continue
+                if not isinstance(scope, ast.Module) and stmt.lineno > expr.lineno:
+                    continue
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                if any(isinstance(t, ast.Name) and t.id == expr.id for t in targets):
+                    return stmt.value
+            if not isinstance(scope, ast.Module) and any(
+                isinstance(arg, ast.arg) and arg.arg == expr.id for arg in ast.iter_child_nodes(scope.args)
+            ):
+                return expr
+        scope = parents.get(id(scope))
+    return expr
+
+
 def check_dg009_no_shadow_preview_economics(path: str, tree: ast.AST, lines: Sequence[str]) -> List[Violation]:
     """DG009: Stage adapters with unmounted stub mode must withhold economics rather than fabricate quotes (AS-M8-1)."""
-    full_src = "\n".join(lines)
-    if "contract_stub_component_unmounted" not in full_src:
+    unmounted = "contract_stub_component_unmounted"
+    docs = _collect_docstring_node_ids(tree)
+    strings = {
+        n.value for n in ast.walk(tree)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs
+    }
+    if unmounted not in strings:
         return []
-    has_withhold = (
-        "economics_unavailable_reason" in full_src
-        or "_withhold_economics" in full_src
-        or "preview_only" in full_src
-        or "contract_preview" in full_src
+    # Keep the module-level check for adapters that clear metrics in a helper.
+    has_withhold = bool(strings & {"economics_unavailable_reason", "preview_only", "contract_preview"}) or any(
+        isinstance(n, ast.Call) and _call_name(n).split(".")[-1] == "_withhold_economics" for n in ast.walk(tree)
     )
-    if not has_withhold:
+
+    # Direct returns expose the values as written, even if the module also has
+    # a withholding helper or a preview label. Leave staged mutations to runtime checks.
+    parents = _build_parent_map(tree)
+    out: List[Violation] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Dict):
+            continue
+        fields = {
+            key.value: node.value.values[i] for i, key in enumerate(node.value.keys)
+            if isinstance(key, ast.Constant) and isinstance(key.value, str)
+        }
+        modes = (_preview_binding(fields[k], parents) for k in ("mode", "binding_mode") if k in fields)
+        if not any(isinstance(m, ast.Constant) and m.value == unmounted for m in modes):
+            continue
+        for key, expr in fields.items():
+            if key not in {
+                "goodput", "goodput_ratio", "effective_goodput_ratio", "annualized_goodput_gain_pp",
+                "useful_accelerator_hours", "useful_petabits_delivered", "saved_useful_accel_hours_per_fault",
+                "fragmentation_waste_usd", "payback_months", "tokens_per_minute_at_slo",
+            } and not (key.startswith(("cost_", "price_")) and key.endswith("_usd")):
+                continue
+            value = _preview_binding(expr, parents)
+            if isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub)):
+                value = _preview_binding(value.operand, parents)
+            if isinstance(value, ast.Constant) and value.value is None:
+                has_withhold = True
+            elif isinstance(value, ast.Constant) and type(value.value) in (int, float):
+                out.append(Violation("DG009", path, expr.lineno, f"Unmounted preview reports numeric {key} (AS-M8-1)"))
+    if not has_withhold and not out:
         return [
             Violation(
                 "DG009",
@@ -461,7 +516,7 @@ def check_dg009_no_shadow_preview_economics(path: str, tree: ast.AST, lines: Seq
                 "Module defines contract_stub_component_unmounted without explicit preview/economics withholding (AS-M8-1)",
             )
         ]
-    return []
+    return out
 
 
 def check_dg010_control_plane_safety(path: str, tree: ast.AST, lines: Sequence[str]) -> List[Violation]:

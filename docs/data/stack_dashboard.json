@@ -1,0 +1,320 @@
+{
+  "architecture_stages": [
+    {
+      "bom_ref": "a841aa4",
+      "boundary": "Contract v1 + PolicyFirewall",
+      "component": "ledgerline",
+      "evidence_class": "SIMULATED",
+      "id": "stage-01",
+      "name": "Demand & Capacity Forecast",
+      "order": "01",
+      "repo_url": "https://github.com/dimaggi-ai/ledgerline",
+      "schema_in": "workload-demand/v1",
+      "schema_out": "capacity-forecast/v1",
+      "summary": "Bottom-up multi-resource demand forecast (prefill/decode, storage, egress, CPU) with P10/P50/P90 bounds."
+    },
+    {
+      "bom_ref": "a841aa4",
+      "boundary": "Pre-signature Fit & Deliverability Gates",
+      "component": "ledgerline",
+      "evidence_class": "SIMULATED",
+      "id": "stage-02",
+      "name": "Contracts & Lease-vs-Own",
+      "order": "02",
+      "repo_url": "https://github.com/dimaggi-ai/ledgerline",
+      "schema_in": "capacity-forecast/v1",
+      "schema_out": "procurement-plan/v1",
+      "summary": "Compares owned liquid-cooled clusters vs leased capacity by cost per useful accelerator-hour."
+    },
+    {
+      "bom_ref": "main",
+      "boundary": "Contract v1 Coherent-Cluster Gate",
+      "component": "usable-compute",
+      "evidence_class": "SIMULATED",
+      "id": "stage-03",
+      "name": "Fabric Qualification",
+      "order": "03",
+      "repo_url": "https://github.com/dimaggi-ai/usable-compute",
+      "schema_in": "fabric-qualification/v1",
+      "schema_out": "qualified-fabric/v1",
+      "summary": "Refuses multi-site pools, undated parameters, excess cluster sizes, and undersized scale-up/scale-out fabrics."
+    },
+    {
+      "bom_ref": "75f63369d8e375c61b573aa6d14ca6eeb7f0dd13",
+      "boundary": "Contiguous Topology & P/D Disaggregation",
+      "component": "scheduler-vs-more-gpus",
+      "evidence_class": "SIMULATED",
+      "id": "stage-04",
+      "name": "Placement & Scheduling",
+      "order": "04",
+      "repo_url": "https://github.com/dimaggi-ai/scheduler-vs-more-gpus",
+      "schema_in": "qualified-fabric/v1",
+      "schema_out": "stage-envelope/v1",
+      "summary": "Separates prefill/decode pools within a single coherent site and enforces contiguous gang placement."
+    },
+    {
+      "bom_ref": "6842ca77f1ef1179caf1fe273ba063ae7004a1fa",
+      "boundary": "Tool Guard + Contiguous Slice Gate",
+      "component": "slice-packer-torus",
+      "evidence_class": "SIMULATED",
+      "id": "stage-05",
+      "name": "Slice Packing & Fragmentation",
+      "order": "05",
+      "repo_url": "https://github.com/dimaggi-ai/slice-packer-torus",
+      "schema_in": "stage-envelope/v1",
+      "schema_out": "slice-placement/v1",
+      "summary": "Compares topology-aware best-fit defragmentation and elastic backfill against raw-GPU first-fit."
+    },
+    {
+      "bom_ref": "580cc43baee943cdfb7d493ab2e0eb90d939c758",
+      "boundary": "Contract v1 + Cycle-Free Optical Cutover",
+      "component": "network-vs-more-gpus",
+      "evidence_class": "SIMULATED",
+      "id": "stage-06",
+      "name": "Network & Optical Failover",
+      "order": "06",
+      "repo_url": "https://github.com/dimaggi-ai/network-vs-more-gpus",
+      "schema_in": "slice-placement/v1",
+      "schema_out": "network-envelope/v1",
+      "summary": "Models per-flow cost-per-bit (IB NDR, RoCEv2, UEC) and optical circuit switch failover economics."
+    },
+    {
+      "bom_ref": "8c29a7c27097963ce745983598784d3e30ea02bf",
+      "boundary": "Tool Guard Quarantine & Drain Gate",
+      "component": "ai-cluster-chaos-fidelity",
+      "evidence_class": "EMULATED-MEASURED",
+      "id": "stage-07",
+      "name": "Reliability, Chaos & Hot-Swap Reserve",
+      "order": "07",
+      "repo_url": "https://github.com/dimaggi-ai/ai-cluster-chaos-fidelity",
+      "schema_in": "network-envelope/v1",
+      "schema_out": "resiliency-envelope/v1",
+      "summary": "Models SDC burn-in escape, collective straggler slowdown, and automated hot-swap failover recovery."
+    },
+    {
+      "bom_ref": "workspace-head",
+      "boundary": "Tool Guard + Bounded Token Budget",
+      "component": "coherent-cluster-stack",
+      "evidence_class": "EMULATED-MEASURED",
+      "id": "stage-08",
+      "name": "Serving & Dynamic Dispatch",
+      "order": "08",
+      "repo_url": "https://github.com/dimaggi-ai/coherent-cluster-stack",
+      "schema_in": "resiliency-envelope/v1",
+      "schema_out": "dispatch-plan/v1",
+      "summary": "Routes inference bursts across qualified coherent islands by cost per useful token under SLO."
+    },
+    {
+      "bom_ref": "1f0b547deca51de974bf09e86e39a24530247882",
+      "boundary": "Exact Decimal Waits + Thermal Goodput Gate",
+      "component": "compute-power-placement",
+      "evidence_class": "SIMULATED",
+      "id": "stage-09",
+      "name": "Power, Energized Shell & Cooling PUE",
+      "order": "09",
+      "repo_url": "https://github.com/dimaggi-ai/compute-power-placement",
+      "schema_in": "dispatch-plan/v1",
+      "schema_out": "facility-envelope/v1",
+      "summary": "Aligns silicon delivery with utility interconnection, BTM bridge triggers, and liquid-cooling PUE ceilings."
+    },
+    {
+      "bom_ref": "main",
+      "boundary": "Hash-Chained Audit + 52/52 CI Guardrails",
+      "component": "tool-guard-core",
+      "evidence_class": "VERIFIED",
+      "id": "stage-10",
+      "name": "Governed Decision Report & Guardrails",
+      "order": "10",
+      "repo_url": "https://github.com/dimaggi-ai/tool-guard-core",
+      "schema_in": "facility-envelope/v1",
+      "schema_out": "decision-report/v1",
+      "summary": "Produces inspectable decision reports with human-only escalation and 52/52 static + runtime CI guardrails."
+    }
+  ],
+  "as_of": "2026-12-26",
+  "brand_mark": "assets/shared-mark-dark.svg",
+  "evidence_notice": "Scorecard values are SIMULATED against the frozen scorecard/v1 scenarios; static guardrails are VERIFIED; S48/S51 runtime probes are EMULATED-MEASURED. Nothing here claims production qualification.",
+  "guardrails": {
+    "combined_catch_rate_pct": 100.0,
+    "combined_caught": 52,
+    "corpus_total": 52,
+    "evidence_class": "VERIFIED",
+    "hill_climb_stages": [
+      {
+        "catch_rate_pct": 0.0,
+        "caught": 0,
+        "false_positives": 0,
+        "label": "Baseline (no guardrails)",
+        "layer": "static",
+        "stage": "Stage 0",
+        "total": 52
+      },
+      {
+        "catch_rate_pct": 5.77,
+        "caught": 3,
+        "false_positives": 0,
+        "label": "Workflow hardening + strict schemas + return types (DG011)",
+        "layer": "static",
+        "stage": "Stage 1",
+        "total": 52
+      },
+      {
+        "catch_rate_pct": 53.85,
+        "caught": 28,
+        "false_positives": 0,
+        "label": "Core Python safety (DG001-DG005 + DG011)",
+        "layer": "static",
+        "stage": "Stage 2",
+        "total": 52
+      },
+      {
+        "catch_rate_pct": 90.38,
+        "caught": 47,
+        "false_positives": 0,
+        "label": "Full DIMAGGI static guardrails (DG001-DG011)",
+        "layer": "static",
+        "stage": "Stage 3",
+        "total": 52
+      },
+      {
+        "catch_rate_pct": 100.0,
+        "caught": 52,
+        "false_positives": 0,
+        "label": "Static DG001-DG011 + M11 Runtime & Chaos Probes (S48-S52)",
+        "layer": "static+runtime",
+        "stage": "Stage 4",
+        "total": 52
+      }
+    ],
+    "live_repo_violations": 0,
+    "rules_count": 11,
+    "runtime_caught": 5,
+    "runtime_probes": [
+      {
+        "case_id": "S48-posix-flock-descendant-race",
+        "evidence_class": "EMULATED-MEASURED",
+        "passed": true,
+        "probe_key": "S48"
+      },
+      {
+        "case_id": "S49-datasheet-calibration-drift",
+        "evidence_class": "SIMULATED",
+        "passed": true,
+        "probe_key": "S49"
+      },
+      {
+        "case_id": "S50-wallclock-receipt-ttl-race",
+        "evidence_class": "SIMULATED",
+        "passed": true,
+        "probe_key": "S50"
+      },
+      {
+        "case_id": "S51-sqlite-wal-lock-contention",
+        "evidence_class": "EMULATED-MEASURED",
+        "passed": true,
+        "probe_key": "S51"
+      },
+      {
+        "case_id": "S52-optical-topology-routing-cycle",
+        "evidence_class": "SIMULATED",
+        "passed": true,
+        "probe_key": "S52"
+      }
+    ],
+    "static_caught": 47
+  },
+  "publication_status": "DRAFT_LOCAL_BUNDLE_NOT_PUBLISHED",
+  "schema_version": "stack-pages-dashboard/v1",
+  "scorecard": {
+    "evidence_class": "SIMULATED",
+    "journeys": [
+      {
+        "baseline_pass": false,
+        "candidate_pass": true,
+        "failed_checks": [],
+        "scenario": "J1"
+      },
+      {
+        "baseline_pass": false,
+        "candidate_pass": true,
+        "failed_checks": [],
+        "scenario": "J2"
+      },
+      {
+        "baseline_pass": false,
+        "candidate_pass": true,
+        "failed_checks": [],
+        "scenario": "J3"
+      },
+      {
+        "baseline_pass": false,
+        "candidate_pass": true,
+        "failed_checks": [],
+        "scenario": "J4"
+      },
+      {
+        "baseline_pass": false,
+        "candidate_pass": true,
+        "failed_checks": [],
+        "scenario": "J5"
+      },
+      {
+        "baseline_pass": false,
+        "candidate_pass": true,
+        "failed_checks": [],
+        "scenario": "J6"
+      },
+      {
+        "baseline_pass": false,
+        "candidate_pass": true,
+        "failed_checks": [],
+        "scenario": "J7"
+      }
+    ],
+    "journeys_passed": 7,
+    "journeys_total": 7,
+    "losses": 0,
+    "manifest_verified": true,
+    "metrics": [
+      {
+        "baseline": 1334748.0,
+        "candidate": 1711964.0,
+        "metric": "useful_accelerator_hours",
+        "verdict": "win"
+      },
+      {
+        "baseline": 4.3499,
+        "candidate": 2.5944,
+        "metric": "cost_per_useful_accelerator_hour_usd",
+        "verdict": "win"
+      },
+      {
+        "baseline": 1146000.0,
+        "candidate": 1650000.0,
+        "metric": "tokens_per_minute_at_slo",
+        "verdict": "win"
+      },
+      {
+        "baseline": 48.0,
+        "candidate": 0.5,
+        "metric": "recovery_time_hours",
+        "verdict": "win"
+      },
+      {
+        "baseline": 0.0,
+        "candidate": 1.0,
+        "metric": "refused_bad_capacity_rate",
+        "verdict": "win"
+      },
+      {
+        "baseline": 0.1429,
+        "candidate": 0.0,
+        "metric": "human_interventions_per_journey",
+        "verdict": "win"
+      }
+    ],
+    "passed": true,
+    "schema_version": "scorecard/v1",
+    "wins": 6
+  }
+}

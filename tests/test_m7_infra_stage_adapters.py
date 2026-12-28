@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import unittest
+from decimal import localcontext
 from unittest.mock import patch
 
 from coherent_cluster_stack import m7_infra_stage_adapters as m7
@@ -257,6 +258,72 @@ class TestM7InfraStageAdapters(unittest.TestCase):
         self.assertEqual(run_energized_shell_stage(req)["status"], "ok")
         req["energized_shell"].update(max_tolerable_stranded_weeks=110, pre_delivery_obligation_usd=1e9)
         self.assertEqual(run_energized_shell_stage(req)["payload"]["gate_decision"], "PASS_GRID")
+
+    def _power_preview(self, **schedule):
+        req = build_m7_default_request()
+        cfg = req["energized_shell"]
+        cfg.update(lpt_transformer_weeks=30, mv_lv_switchgear_weeks=30,
+                   max_tolerable_stranded_weeks=26, bridge_capex_usd_per_mw=0,
+                   btm_energy_usd_per_mwh=65, annual_financing_carry_rate=0.5,
+                   capex_usd_per_accelerator=104)
+        cfg.update(schedule)
+        with patch.object(m7, "_try_import", return_value=None):
+            stage = run_energized_shell_stage(req)
+        p = stage["payload"]
+        self.assertEqual(p["binding_mode"], "contract_stub_component_unmounted")
+        self.assertEqual(p["capacity_basis"], "contract_preview")
+        self.assertTrue(p["useful_capacity_withheld"])
+        self.assertFalse(p["coherent_fabric_qualified"])
+        self.assertIsNone(p["conditional_useful_accelerators_per_mw"])
+        self.assertNotIn("pricing", p)
+        return stage
+
+    def test_m7_power_preview_exact_grid_and_remaining_bridge_wait(self) -> None:
+        grid = self._power_preview(silicon_delivery_weeks=40.4, utility_interconnection_weeks=66.4,
+                                   btm_enabled=False)
+        self.assertEqual(grid["status"], "ok")
+        self.assertEqual(grid["payload"]["gate_decision"], "PASS_GRID")
+        self.assertEqual(grid["payload"]["stranded_weeks_grid_only"], 26)
+
+        bridge = self._power_preview(silicon_delivery_weeks=40.4, utility_interconnection_weeks=66.5,
+                                     btm_deployment_weeks=66.4)
+        self.assertEqual(bridge["status"], "ok")
+        p = bridge["payload"]
+        self.assertEqual(p["gate_decision"], "CONDITIONAL_BTM_BRIDGE")
+        self.assertEqual(p["stranded_weeks_with_btm"], 26)
+        self.assertEqual(p["btm_bridge_overlap_weeks"], 0.1)
+        # Only the 0.1 weeks of overlap avoid carry at $1,024 per week.
+        self.assertEqual(p["net_savings_with_btm_usd"], 102.4)
+
+    def test_m7_power_preview_refuses_one_float_above_limit(self) -> None:
+        ready = math.nextafter(126, math.inf)
+        for bridge in (False, True):
+            with self.subTest(bridge=bridge), localcontext() as context:
+                context.prec = 2
+                stage = self._power_preview(silicon_delivery_weeks=100, btm_enabled=bridge,
+                                            utility_interconnection_weeks=180 if bridge else ready,
+                                            btm_deployment_weeks=ready)
+                self.assertEqual(stage["status"], "refused")
+                p = stage["payload"]
+                self.assertEqual(p["gate_decision"], "REFUSE_STRANDED")
+                wait = "stranded_weeks_with_btm" if bridge else "stranded_weeks_grid_only"
+                self.assertGreater(p[wait], 26)
+                if bridge:
+                    self.assertGreater(p["net_savings_with_btm_usd"], 0)
+
+    def test_m7_power_preview_separates_standby_and_compute_costs(self) -> None:
+        stage = self._power_preview(
+            silicon_delivery_weeks=66.4, utility_interconnection_weeks=99.4, btm_deployment_weeks=40.4,
+            it_kw_per_accelerator=1000 / 1024, network_storage_overhead_fraction=0, pue=1,
+            capex_usd_per_accelerator=1040, bridge_capex_usd_per_mw=10_000,
+            btm_energy_usd_per_mwh=100, grid_energy_usd_per_mwh=90,
+            pre_delivery_standby_mw=0.5, pre_delivery_obligation_usd=100,
+        )
+        p = stage["payload"]
+        self.assertEqual(p["btm_bridge_overlap_weeks"], 33)
+        standby = 26 * 168 * 0.5 * 100
+        premium = 33 * 168 * 1 * (100 - 90)
+        self.assertEqual(p["net_savings_with_btm_usd"], 33 * 10_240 - 10_000 - premium - standby - 100)
 
     def test_m7_inventory_and_invisible_identifiers_fail_before_tool_guard(self) -> None:
         for key, value in (("requested_accelerators", 7), ("workload_id", "\u200b")):

@@ -30,6 +30,7 @@ import math
 import pathlib
 import re
 import sys
+from fractions import Fraction
 from typing import Any, Dict, Optional
 
 from coherent_cluster_stack.contracts import (
@@ -382,6 +383,13 @@ def run_sdc_burnin_stage(
     )
 
 
+def _preview_elapsed_weeks(later: float, earlier: float) -> float:
+    """Subtract decimal schedule dates exactly before converting the wait to float."""
+    if later <= earlier:
+        return 0.0
+    return float(Fraction(str(later)) - Fraction(str(earlier)))
+
+
 def run_energized_shell_stage(
     request: Dict[str, Any],
     *,
@@ -526,17 +534,18 @@ def run_energized_shell_stage(
         it_mw = (accels * it_kw * (1.0 + net_ovh)) / 1000.0
         fac_mw = it_mw * pue
         grid_ready = max(util_wks, lpt_wks, sw_wks)
-        stranded_grid = max(0.0, grid_ready - si_wks)
-        carry_per_wk = (accels * capex_accel * carry_rate) / 52.0
+        stranded_grid = _preview_elapsed_weeks(grid_ready, si_wks)
         if btm_enabled:
             bridge_ready = max(sw_wks, btm_wks)
-            overlap_wks = max(0.0, grid_ready - max(si_wks, bridge_ready))
-            eff_ready = min(grid_ready, bridge_ready)
-            stranded_btm = max(0.0, eff_ready - si_wks)
-            energy_premium = max(0.0, btm_mwh - grid_mwh) * fac_mw * overlap_wks * 168.0
-            pre_cost = pre_obl + standby_mw * btm_mwh * max(0.0, min(si_wks, grid_ready) - bridge_ready) * 168.0
+            stranded_btm = _preview_elapsed_weeks(min(grid_ready, bridge_ready), si_wks)
+            overlap_wks = _preview_elapsed_weeks(grid_ready, max(si_wks, bridge_ready))
+            standby_wks = _preview_elapsed_weeks(min(si_wks, grid_ready), bridge_ready)
+            energy_premium = max(0.0, btm_mwh - grid_mwh) * fac_mw * (overlap_wks * 168.0)
+            pre_cost = pre_obl + standby_mw * btm_mwh * (standby_wks * 168.0)
             bridge_cost = fac_mw * bridge_capex + energy_premium + pre_cost
-            net_savings = (stranded_grid - stranded_btm) * carry_per_wk - bridge_cost
+            carry_per_wk = accels * capex_accel * (carry_rate / 52.0)
+            # Avoid cancellation from subtracting two already converted waits.
+            net_savings = overlap_wks * carry_per_wk - bridge_cost
         else:
             overlap_wks, stranded_btm, net_savings = None, None, None
         if stranded_grid <= limit:
