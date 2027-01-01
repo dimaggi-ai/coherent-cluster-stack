@@ -31,6 +31,18 @@
       ]
     },
     "stages": {"type": "array", "items": {"type": "object"}},
-    "audit_trail": {"type": "array", "items": {"type": "object"}}
+    "audit_trail": {"type": "array", "items": {"type": "object"}},
+    "lineage": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "dag_id",
+        "root_hash",
+        "node_count",
+        "edge_count",
+        "effective_evidence_class",
+        "integrity_verified"
+      ]
+    }
   }
 }

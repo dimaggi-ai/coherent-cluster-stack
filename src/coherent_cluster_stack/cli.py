@@ -8,6 +8,7 @@ import sys
 from typing import Sequence
 
 from coherent_cluster_stack.contracts import validate_schemas_on_disk
+from coherent_cluster_stack.m13_data_posture import audit_repo_data_posture
 from coherent_cluster_stack.pipeline import (
     build_j1_qualified_request,
     build_j2_unqualified_request,
@@ -20,6 +21,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("validate-schemas", help="Validate all v1 JSON schemas on disk")
+    sub.add_parser("data-posture", help="Audit dataset BOM, component BOM pin hygiene, and Merkle stage lineage")
     sub.add_parser("demo", help="Run M1 J1 (success) and J2 (refusal) synthetic journeys")
 
     p_j = sub.add_parser("run-journey", help="Run a specific journey")
@@ -30,6 +32,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         schemas = validate_schemas_on_disk()
         print(json.dumps({"validated_schemas": schemas, "count": len(schemas)}, indent=2, allow_nan=False))
         return 0
+
+    if args.command == "data-posture":
+        result = audit_repo_data_posture()
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return 0 if result["passed"] else 1
 
     if args.command == "run-journey":
         req = build_j1_qualified_request() if args.journey == "j1" else build_j2_unqualified_request()
