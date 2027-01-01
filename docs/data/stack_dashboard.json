@@ -1,7 +1,7 @@
 {
   "architecture_stages": [
     {
-      "bom_ref": "a841aa4",
+      "bom_ref": "cade3b5df61f44aee5efa42e5821f89e869a8eaf",
       "boundary": "Contract v1 + PolicyFirewall",
       "component": "ledgerline",
       "evidence_class": "SIMULATED",
@@ -14,7 +14,7 @@
       "summary": "Bottom-up multi-resource demand forecast (prefill/decode, storage, egress, CPU) with P10/P50/P90 bounds."
     },
     {
-      "bom_ref": "a841aa4",
+      "bom_ref": "cade3b5df61f44aee5efa42e5821f89e869a8eaf",
       "boundary": "Pre-signature Fit & Deliverability Gates",
       "component": "ledgerline",
       "evidence_class": "SIMULATED",
@@ -27,7 +27,7 @@
       "summary": "Compares owned liquid-cooled clusters vs leased capacity by cost per useful accelerator-hour."
     },
     {
-      "bom_ref": "main",
+      "bom_ref": "eca071496c8ef52c5144261aaa02a386d2361c6d",
       "boundary": "Contract v1 Coherent-Cluster Gate",
       "component": "usable-compute",
       "evidence_class": "SIMULATED",
@@ -118,7 +118,7 @@
       "summary": "Aligns silicon delivery with utility interconnection, BTM bridge triggers, and liquid-cooling PUE ceilings."
     },
     {
-      "bom_ref": "main",
+      "bom_ref": "e9bb685c4868414ef7e75bbc8534279fad356010",
       "boundary": "Hash-Chained Audit + 52/52 CI Guardrails",
       "component": "tool-guard-core",
       "evidence_class": "VERIFIED",
@@ -131,7 +131,7 @@
       "summary": "Produces inspectable decision reports with human-only escalation and 52/52 static + runtime CI guardrails."
     }
   ],
-  "as_of": "2026-12-26",
+  "as_of": "2027-01-01",
   "brand_mark": "assets/shared-mark-dark.svg",
   "evidence_notice": "Scorecard values are SIMULATED against the frozen scorecard/v1 scenarios; static guardrails are VERIFIED; S48/S51 runtime probes are EMULATED-MEASURED. Nothing here claims production qualification.",
   "guardrails": {

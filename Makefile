@@ -1,6 +1,6 @@
 PYTHON ?= python3
 
-.PHONY: test demo lint guardrails pages-dashboard scorecard m2-demo m3-demo m4-demo m5-demo m7-demo m8-demo m9-demo m11-demo clean
+.PHONY: test demo lint guardrails data-posture pages-dashboard scorecard m2-demo m3-demo m4-demo m5-demo m7-demo m8-demo m9-demo m11-demo clean
 
 test:
 	PYTHONPATH=src:. $(PYTHON) -m unittest discover -s tests -v
@@ -37,6 +37,9 @@ lint:
 
 guardrails:
 	$(PYTHON) -B -W error tools/ci_guardrails.py --root . --source-dirs src,tools
+
+data-posture:
+	PYTHONPATH=src:. $(PYTHON) -B -W error -m coherent_cluster_stack.cli data-posture
 
 pages-dashboard:
 	PYTHONPATH=src:. $(PYTHON) -B -W error tools/build_pages_dashboard.py

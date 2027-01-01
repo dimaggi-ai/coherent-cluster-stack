@@ -1,0 +1,109 @@
+{
+  "schema_version": "dataset-bom/v1",
+  "as_of": "2027-01-01",
+  "note": "Verified public dataset and empirical trace registry for the Coherent-Cluster Stack. Restricted traces are explicitly listed under prohibited_redistribution_ids and must never be committed.",
+  "datasets": [
+    {
+      "dataset_id": "alibaba-gpu-v2020",
+      "name": "Alibaba Cluster Trace GPU v2020 (PAI)",
+      "source_url": "https://github.com/alibaba/clusterdata",
+      "as_of": "2026-12-11",
+      "license": "Apache-2.0",
+      "redistribution_allowed": false,
+      "local_storage_policy": "metadata_only",
+      "evidence_class": "EXTERNAL",
+      "sha256_or_ref": "cluster-trace-gpu-v2020",
+      "notes": "Referenced for GPU job-size distributions and placement fragmentation patterns; raw trace not redistributed in this repository."
+    },
+    {
+      "dataset_id": "microsoft-philly-2019",
+      "name": "Microsoft Philly GPU Cluster Trace (ATC 2019)",
+      "source_url": "https://github.com/msr-fiddle/philly-traces",
+      "as_of": "2026-12-11",
+      "license": "MSR-LA-Research",
+      "redistribution_allowed": false,
+      "local_storage_policy": "metadata_only",
+      "evidence_class": "EXTERNAL",
+      "sha256_or_ref": "philly-traces-atc2019",
+      "notes": "Referenced for multi-GPU gang scheduling and job failure/retry distributions; raw trace not redistributed."
+    },
+    {
+      "dataset_id": "google-borg-2019",
+      "name": "Google ClusterData 2019 (Borg)",
+      "source_url": "https://github.com/google/cluster-data",
+      "as_of": "2026-12-11",
+      "license": "CC-BY-4.0",
+      "redistribution_allowed": true,
+      "local_storage_policy": "derived_summary_only",
+      "evidence_class": "EXTERNAL",
+      "sha256_or_ref": "clusterdata-2019",
+      "notes": "Public CC-BY-4.0 workload scheduling trace; only compact derived summaries are stored if needed."
+    },
+    {
+      "dataset_id": "burstgpt-2024",
+      "name": "BurstGPT LLM Serving Workload Trace",
+      "source_url": "https://github.com/HPMLL/BurstGPT",
+      "as_of": "2026-12-11",
+      "license": "CC-BY-4.0",
+      "redistribution_allowed": true,
+      "local_storage_policy": "derived_summary_only",
+      "evidence_class": "EXTERNAL",
+      "sha256_or_ref": "burstgpt-v1",
+      "notes": "Public CC-BY-4.0 LLM request arrival and token-length distribution trace for serving/dispatch modeling."
+    },
+    {
+      "dataset_id": "azure-llm-inference-2024",
+      "name": "Azure Public Dataset LLM Inference Trace (2024)",
+      "source_url": "https://github.com/Azure/AzurePublicDataset",
+      "as_of": "2026-12-11",
+      "license": "CC-BY-4.0",
+      "redistribution_allowed": true,
+      "local_storage_policy": "derived_summary_only",
+      "evidence_class": "EXTERNAL",
+      "sha256_or_ref": "AzureLLMInferenceTrace_conv_2024",
+      "notes": "Public CC-BY-4.0 prefill/decode token distribution trace."
+    },
+    {
+      "dataset_id": "meta-llama3-reliability-2024",
+      "name": "Meta Llama 3 Herd of Models Failure & Availability Report",
+      "source_url": "https://arxiv.org/abs/2407.21783",
+      "as_of": "2026-12-10",
+      "license": "arXiv-perpetual-non-exclusive",
+      "redistribution_allowed": false,
+      "local_storage_policy": "derived_summary_only",
+      "evidence_class": "EXTERNAL",
+      "sha256_or_ref": "arXiv:2407.21783v3",
+      "notes": "Verbatim cited figures only (419 unexpected interruptions in 54 days; >90% effective training time; 38-43% MFU)."
+    },
+    {
+      "dataset_id": "bytedance-megascale-2024",
+      "name": "ByteDance MegaScale NSDI 2024 Paper",
+      "source_url": "https://arxiv.org/abs/2402.15627",
+      "as_of": "2026-12-10",
+      "license": "arXiv-perpetual-non-exclusive",
+      "redistribution_allowed": false,
+      "local_storage_policy": "derived_summary_only",
+      "evidence_class": "EXTERNAL",
+      "sha256_or_ref": "arXiv:2402.15627v1",
+      "notes": "Verbatim cited figures only (12,288 GPUs; 55.2% MFU; >100 restarts over several weeks; >90% effective training time rate)."
+    },
+    {
+      "dataset_id": "acme-internlm-2024",
+      "name": "Acme / InternLM Characterization NSDI 2024 Paper",
+      "source_url": "https://arxiv.org/abs/2403.07648",
+      "as_of": "2026-12-10",
+      "license": "arXiv-perpetual-non-exclusive",
+      "redistribution_allowed": false,
+      "local_storage_policy": "derived_summary_only",
+      "evidence_class": "EXTERNAL",
+      "sha256_or_ref": "arXiv:2403.07648v1",
+      "notes": "Verbatim cited figures only (4,704 A100 GPUs across Seren 2,288 + Kalos 2,416; Mar-Aug 2023; ~40% median SM activity)."
+    }
+  ],
+  "prohibited_redistribution_ids": [
+    "alibaba-gpu-v2023",
+    "alibaba-gpu-v2026",
+    "titangpulife",
+    "lanl-hpc-restricted"
+  ]
+}

@@ -9,6 +9,7 @@ from coherent_cluster_stack.contracts import (
     ToolGuardGate,
     validate_fabric_qualification_v1,
 )
+from coherent_cluster_stack.m13_data_posture import build_pipeline_lineage_dag
 
 AS_OF_DEFAULT = "2026-12-11"
 
@@ -222,7 +223,7 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
                 refusal_reason=str(exc),
             )
         )
-        return {
+        refused_report = {
             "schema_version": "decision-report/v1",
             "journey_id": journey_id,
             "outcome": "refused",
@@ -240,6 +241,18 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
             "stages": stages,
             "audit_trail": tg.audit_trail,
         }
+        dag = build_pipeline_lineage_dag(request, refused_report)
+        verified = dag.verify_integrity()
+        refused_report["lineage"] = {
+            "schema_version": "lineage-dag/v1",
+            "dag_id": dag.dag_id,
+            "root_hash": verified["root_hash"],
+            "node_count": verified["node_count"],
+            "edge_count": verified["edge_count"],
+            "effective_evidence_class": verified["effective_evidence_class"],
+            "integrity_verified": verified["integrity_verified"],
+        }
+        return refused_report
 
     stages.append(
         _envelope("fabric_qualification", "ok", qual, provenance="fabric-qualification/v1")
@@ -321,7 +334,7 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
         )
     )
 
-    return {
+    approved_report = {
         "schema_version": "decision-report/v1",
         "journey_id": journey_id,
         "outcome": "approved",
@@ -338,3 +351,15 @@ def run_stack_pipeline(request: Dict[str, Any], gate: Optional[ToolGuardGate] = 
         "stages": stages,
         "audit_trail": tg.audit_trail,
     }
+    dag = build_pipeline_lineage_dag(request, approved_report)
+    verified = dag.verify_integrity()
+    approved_report["lineage"] = {
+        "schema_version": "lineage-dag/v1",
+        "dag_id": dag.dag_id,
+        "root_hash": verified["root_hash"],
+        "node_count": verified["node_count"],
+        "edge_count": verified["edge_count"],
+        "effective_evidence_class": verified["effective_evidence_class"],
+        "integrity_verified": verified["integrity_verified"],
+    }
+    return approved_report

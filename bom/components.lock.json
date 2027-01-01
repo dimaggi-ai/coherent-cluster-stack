@@ -1,19 +1,19 @@
 {
   "schema_version": "bom/v1",
-  "as_of": "2026-12-26",
+  "as_of": "2027-01-01",
   "note": "Integration hub dependency pins. Component fixes belong in their own home repositories.",
   "public_components": [
     {
       "name": "ledgerline",
       "repo": "https://github.com/dimaggi-ai/ledgerline",
-      "ref": "a841aa4",
+      "ref": "cade3b5df61f44aee5efa42e5821f89e869a8eaf",
       "license": "Apache-2.0",
       "stage": "demand_and_contracts"
     },
     {
       "name": "usable-compute",
       "repo": "https://github.com/dimaggi-ai/usable-compute",
-      "ref": "main",
+      "ref": "eca071496c8ef52c5144261aaa02a386d2361c6d",
       "license": "pending-owner-decision",
       "stage": "fabric_qualification"
     },
@@ -36,7 +36,7 @@
     {
       "name": "span-contract",
       "repo": "https://github.com/dimaggi-ai/span-contract",
-      "ref": "main",
+      "ref": "c444784acdfb865c6b5fe851cb5445fd27baba4a",
       "license": "public",
       "stage": "placement"
     },
@@ -59,7 +59,7 @@
     {
       "name": "reliability-economics",
       "repo": "https://github.com/dimaggi-ai/reliability-economics",
-      "ref": "main",
+      "ref": "0cd7a16dfbb07d6779b9431fdd44b89fa43d86f7",
       "license": "public",
       "stage": "reliability_and_reserve"
     },
@@ -90,7 +90,7 @@
     {
       "name": "tool-guard-core",
       "repo": "https://github.com/dimaggi-ai/tool-guard-core",
-      "ref": "main",
+      "ref": "e9bb685c4868414ef7e75bbc8534279fad356010",
       "license": "Apache-2.0",
       "stage": "tool_guard_boundary"
     }
